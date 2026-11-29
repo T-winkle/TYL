@@ -4415,7 +4415,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tyl-app"
-version = "0.1.0-beta.7"
+version = "0.1.0-beta.8"
 dependencies = [
  "block2",
  "futures-util",
@@ -4446,7 +4446,7 @@ dependencies = [
 
 [[package]]
 name = "tyl-cli"
-version = "0.1.0-beta.7"
+version = "0.1.0-beta.8"
 dependencies = [
  "serde_json",
  "tyl-core",
@@ -4455,7 +4455,7 @@ dependencies = [
 
 [[package]]
 name = "tyl-core"
-version = "0.1.0-beta.7"
+version = "0.1.0-beta.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -4464,7 +4464,7 @@ dependencies = [
 
 [[package]]
 name = "tyl-platform"
-version = "0.1.0-beta.7"
+version = "0.1.0-beta.8"
 dependencies = [
  "objc2",
  "objc2-app-kit",

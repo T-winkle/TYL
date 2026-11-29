@@ -1,0 +1,59 @@
+name: macOS build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: Build & test (macOS ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/tyl-app/ui/package-lock.json
+      - name: Install frontend dependencies
+        run: npm --prefix apps/tyl-app/ui ci
+      - name: Check frontend
+        run: npm --prefix apps/tyl-app/ui run check
+      - name: Bundle app
+        working-directory: apps/tyl-app
+        run: ./ui/node_modules/.bin/tauri build -- --locked
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --release --locked -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace --release --locked
+      - name: Verify and archive app
+        env:
+          APP_ARCH: ${{ matrix.arch }}
+        run: |
+          bundle_dir=target/release/bundle/macos
+          app="$bundle_dir/TYL.app"
+          codesign --verify --deep --strict "$app"
+          lipo "$app/Contents/MacOS/tyl-app" -verify_arch "$APP_ARCH"
+          tar -czf "$RUNNER_TEMP/TYL-macos-$APP_ARCH.tar.gz" \
+            -C "$bundle_dir" TYL.app -C "$GITHUB_WORKSPACE" LICENSE
+      - name: Upload app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tyl-app-macos-${{ matrix.arch }}
+          path: ${{ runner.temp }}/TYL-macos-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0

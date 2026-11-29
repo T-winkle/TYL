@@ -2,6 +2,12 @@
 
 本文档记录 TYL 面向用户的主要变化。版本号遵循 Semantic Versioning。
 
+## [0.1.0-beta.8] - 2026-11-29
+
+- GitHub Releases 新增 macOS 预览包，分别适用于 Apple Silicon（`arm64`）和 Intel Mac（`x86_64`）。
+- Windows 安装包、便携包和两种 macOS 包使用同一份 `SHA256SUMS.txt` 校验文件。
+- README 加入 macOS 预览徽章，并说明架构选择、首次启动和辅助功能授权。
+
 ## [0.1.0-beta.7] - 2026-11-29
 
 - 新增划词自动翻译。双击选词或拖选后松开鼠标即可显示结果。默认保留快捷键模式，可在设置或托盘菜单切换。

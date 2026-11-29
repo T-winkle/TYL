@@ -12,7 +12,8 @@
 <p align="center">
   <a href="https://github.com/T-winkle/TYL/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/T-winkle/TYL/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="Windows 10 / 11" src="https://img.shields.io/badge/Windows-10%20%2F%2011-4f64ad?logo=windows11&logoColor=white">
-  <img alt="Release beta" src="https://img.shields.io/badge/release-0.1.0--beta.7-4f64ad">
+  <a href="#macos-预览版"><img alt="macOS 预览版" src="https://img.shields.io/badge/macOS-Preview-4f64ad?logo=apple&logoColor=white"></a>
+  <img alt="Release beta" src="https://img.shields.io/badge/release-0.1.0--beta.8-4f64ad">
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-263238"></a>
 </p>
 
@@ -31,7 +32,7 @@ TYL 是纯客户端应用，无法知道有多少用户在使用，如果你平�
 </p>
 
 > [!IMPORTANT]
-> `0.1.0-beta.7` 的公开安装包面向 Windows 10 / 11 x64。未签名安装包首次运行可能出现 SmartScreen 提示，请从本仓库下载并核对 SHA-256。
+> 请从 GitHub Releases 下载，并使用对应版本的 `SHA256SUMS.txt` 核对发布包。Windows 未签名安装包首次运行可能出现 SmartScreen 提示。
 
 ## 为什么是 TYL
 
@@ -49,6 +50,7 @@ TYL 是纯客户端应用，无法知道有多少用户在使用，如果你平�
 
 从 [GitHub Releases](https://github.com/T-winkle/TYL/releases) 下载对应版本。
 
+### Windows
 
 启动后 TYL 静默驻留系统托盘：
 
@@ -60,6 +62,12 @@ TYL 是纯客户端应用，无法知道有多少用户在使用，如果你平�
 
 > [!TIP]
 > Windows 11 通常已经包含 WebView2 Runtime；系统缺失时，安装包会调用微软引导程序联网安装。
+
+### macOS 预览版
+
+Apple Silicon（M 系列）选择 `macos-arm64.tar.gz` 后缀的包，Intel Mac 选择 `macos-x86_64.tar.gz` 后缀的包。解压后将 `TYL.app` 移入「应用程序」。
+
+TYL 启动后驻留菜单栏，默认快捷键为 **⌥ Option+T**。首次取词需要在系统设置中为 TYL 开启辅助功能权限。预览包使用 ad-hoc 签名，未经 Apple 公证，首次打开可能被 Gatekeeper 拦截。
 
 ## 核心体验
 
@@ -154,7 +162,7 @@ apps/tyl-app/
 
 ## 当前边界
 
-- 当前正式发布 Windows 10 / 11 x64，macOS 可本地构建。
+- Windows 提供 x64 安装包和便携版。macOS 提供 Apple Silicon 和 Intel 预览版。
 - 自绘编辑器应用暴露的 UIA 能力因版本而异；无法安全确认选区时，替换功能会拒绝执行，但复制译文仍然可用。
 - 尚未提供自动更新。
 
