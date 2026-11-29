@@ -1,6 +1,7 @@
 // Development-only fixture. Not a production Vite entry, never contacts translation services.
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
+import { version } from "../src-tauri/tauri.conf.json";
 const query = new URLSearchParams(location.search);
 mockWindows(query.get("page") === "settings" ? "settings" : "popup");
 const theme = query.get("theme") ?? "light";
@@ -35,6 +36,7 @@ Object.assign(window, { __tylPreview: { calls, emit } });
 mockIPC(
   (command, args) => {
     calls.push({ command, args });
+    if (command === "plugin:app|version") return version;
     if (command === "get_settings") return structuredClone(cfg);
     if (command === "get_autostart") return false;
     if (command === "test_llm") return query.get("testError") === "true" ? Promise.reject("AI HTTP 401：API Key 无效或已过期") : 200;

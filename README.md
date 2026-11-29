@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://github.com/T-winkle/TYL/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/T-winkle/TYL/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="Windows 10 / 11" src="https://img.shields.io/badge/Windows-10%20%2F%2011-4f64ad?logo=windows11&logoColor=white">
-  <img alt="Release beta" src="https://img.shields.io/badge/release-0.1.0--beta.6-4f64ad">
+  <img alt="Release beta" src="https://img.shields.io/badge/release-0.1.0--beta.7-4f64ad">
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-263238"></a>
 </p>
 
@@ -31,7 +31,7 @@ TYL 是纯客户端应用，无法知道有多少用户在使用，如果你平�
 </p>
 
 > [!IMPORTANT]
-> `0.1.0-beta.6` 的公开安装包面向 Windows 10 / 11 x64。未签名安装包首次运行可能出现 SmartScreen 提示，请从本仓库下载并核对 SHA-256。
+> `0.1.0-beta.7` 的公开安装包面向 Windows 10 / 11 x64。未签名安装包首次运行可能出现 SmartScreen 提示，请从本仓库下载并核对 SHA-256。
 
 ## 为什么是 TYL
 

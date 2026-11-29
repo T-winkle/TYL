@@ -6,6 +6,7 @@ import {
   Show,
   For,
 } from "solid-js";
+import { getVersion } from "@tauri-apps/api/app";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -150,6 +151,7 @@ function pageMeta(tab: Tab): { eyebrow: string; title: string; desc: string } {
 
 export function Settings() {
   const [s, setS] = createSignal<SettingsData | null>(null);
+  const [appVersion, setAppVersion] = createSignal<string>();
   const [status, setStatus] = createSignal("");
   const [statusError, setStatusError] = createSignal(false);
   const [recording, setRecording] = createSignal(false);
@@ -218,6 +220,7 @@ export function Settings() {
   });
 
   onMount(async () => {
+    void getVersion().then(setAppVersion, () => {});
     unlistenMode = listen<SettingsData["trigger_mode"]>("tyl://trigger-mode", ({payload}) => {
       if (!s()) return;
       cancelRecord();
@@ -503,7 +506,7 @@ export function Settings() {
               </div>
               <div class="nav-footer">
                 <span>{tr("阅读，不止一种语言", "Read beyond one language")}</span>
-                <small>TYL · 0.1.0</small>
+                <small>TYL{appVersion() ? ` · ${appVersion()}` : ""}</small>
               </div>
             </nav>
 

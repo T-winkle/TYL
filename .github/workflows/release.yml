@@ -107,14 +107,19 @@ jobs:
           }
 
           $releaseNotesPath = Join-Path $env:RUNNER_TEMP 'tyl-release-notes.md'
-          $releaseNotes = Get-Content 'CHANGELOG.md' -Raw
+          $changelog = Get-Content -LiteralPath 'CHANGELOG.md' -Raw
+          $versionHeading = '\A##[ \t]+\[{0}\](?=[ \t\r\n]|$)' -f [regex]::Escape($version)
+          $versionSections = @($changelog -csplit '(?m)(?=^##[ \t]+)' | Where-Object { $_ -cmatch $versionHeading })
+          if ($versionSections.Count -ne 1) {
+            throw "Expected exactly one CHANGELOG.md section for version $version; found $($versionSections.Count)."
+          }
+          $releaseNotes = $versionSections[0].TrimEnd()
           if ($env:TYL_RELEASE_SIGNED -ne 'true') {
             $unsignedNotice = @'
           > [!WARNING]
           > 此测试版暂未进行 Windows 代码签名，首次运行可能出现 SmartScreen 提示。请只从本仓库下载，并使用 `SHA256SUMS.txt` 校验文件。
-
           '@
-            $releaseNotes = $unsignedNotice + $releaseNotes
+            $releaseNotes = $unsignedNotice + "`n`n" + $releaseNotes
           }
           Set-Content -LiteralPath $releaseNotesPath -Value $releaseNotes -Encoding utf8NoBOM
 

@@ -244,6 +244,19 @@ fn mouse_text_target(
         {
             return Ok(true);
         }
+        // WPS Writer exposes its document as a Group without TextPattern or
+        // a standard I-beam. Only trust the document view when the mouse hit
+        // is the same UIA element as the current keyboard focus.
+        if role == UIA_GroupControlTypeId
+            && hit
+                .CurrentClassName()
+                .is_ok_and(|class| class == "KxWpsView")
+            && uia
+                .CompareElements(&hit, &focus)
+                .is_ok_and(|same| same.as_bool())
+        {
+            return Ok(true);
+        }
         // Opaque PDF/editor surfaces often expose just a pane plus the system text cursor.
         let mut cursor = CURSORINFO {
             cbSize: std::mem::size_of::<CURSORINFO>() as u32,
