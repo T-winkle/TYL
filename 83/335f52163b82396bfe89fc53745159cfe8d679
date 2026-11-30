@@ -1,0 +1,41 @@
+scripts/check-engine-completeness.js
+  s_5e0633b3b15b12::t_f98a16271817c4 7,15
+scripts/check-lazy-word.js
+  s_5e0633b3b15b12::t_f98a16271817c4 6,8
+README.md
+  s_5e0633b3b15b12::t_f96e81d2377a53 16
+apps/tyl-app/ui/preview.ts
+  s_5e0633b3b15b12::t_f98a16271817c4 58,80,103,129
+apps/tyl-app/ui/package.json
+  s_5e0633b3b15b12::t_f96e81d2377a53 4
+Cargo.toml
+  s_5e0633b3b15b12::t_f96e81d2377a53 11
+scripts/check-popup-races.js
+  s_5e0633b3b15b12::t_329a811dca4a9b 31,33-34
+  s_5e0633b3b15b12::t_d1e47caed29f9e 32
+  s_5e0633b3b15b12::t_f98a16271817c4 6-7,9,22
+apps/tyl-app/src-tauri/tauri.conf.json
+  s_5e0633b3b15b12::t_f96e81d2377a53 4
+CHANGELOG.md
+  s_5e0633b3b15b12::t_f96e81d2377a53 5-9
+Cargo.lock
+  s_5e0633b3b15b12::t_d141007af12c6a 4418,4449,4458,4467
+apps/tyl-app/ui/package-lock.json
+  s_5e0633b3b15b12::t_a04666d6826af4 3,9
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "83335f52163b82396bfe89fc53745159cfe8d679",
+  "prompts": {},
+  "sessions": {
+    "s_5e0633b3b15b12": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1fce7-199e-74a1-9714-12ba57ed8fd9",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Joyee <joyee@U-6XD9560Q-0629.local>"
+    }
+  }
+}
