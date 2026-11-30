@@ -55,6 +55,7 @@ mockIPC(
         () =>
           emit("tyl://translate", {
             request_id: args?.request_id,
+            translation_revision: args?.translation_revision,
             service: args?.engine,
             phase: "done",
             text: "这是切换标签后按需请求的译文。",
@@ -76,6 +77,7 @@ if (query.get("page") === "settings") {
       : "  Well-designed tools should help people read with less effort.\nThey should preserve the meaning of the original text while making the translation clear, natural, and easy to understand.  ";
   await emit("tyl://captured", {
     request_id: 42,
+    translation_revision: 0,
     text: isWord ? "consider" : original.trim().replace("\n", " "),
     source: { kind: query.get("source") ?? "uia", restored: true },
     elapsed_ms: 34,
@@ -98,6 +100,7 @@ if (query.get("page") === "settings") {
   if (isWord) {
     await emit("tyl://translate", {
       request_id: 42,
+      translation_revision: 0,
       service: "dict",
       phase: "dict",
       text: JSON.stringify({
@@ -123,6 +126,7 @@ if (query.get("page") === "settings") {
   for (const service of isWord ? [] : scenario === "stacked" ? engines : ["bing"]) {
     await emit("tyl://translate", {
       request_id: 42,
+      translation_revision: 0,
       service,
       phase: scenario === "error" ? "error" : "done",
       text:

@@ -4,7 +4,7 @@ async (page) => {
   const check = (ok, message) => { if (!ok) throw Error(message); };
   const present = (id, allowed = true) => page.evaluate(async ({id, allowed}) => {
     await window.__tylPreview.emit('tyl://captured', {
-      request_id:id, text:'A complete translation fixture.', source:{kind:'uia'},
+      request_id:id, translation_revision:0, text:'A complete translation fixture.', source:{kind:'uia'},
       elapsed_ms:0, target_exe:'custom-editor', engines:['bing','youdao','llm'],
       result_display:'tabs', grow_upward:false, theme:'light', color_scheme:'indigo',
       show_source:false, is_word:false, dictionary:false, can_replace:allowed,
@@ -12,7 +12,7 @@ async (page) => {
     });
   }, {id, allowed});
   const event = (id, service, phase, text = '') => page.evaluate(async payload =>
-    window.__tylPreview.emit('tyl://translate', payload), {request_id:id,service,phase,text});
+    window.__tylPreview.emit('tyl://translate', payload), {request_id:id, translation_revision:0,service,phase,text});
   const tab = name => page.getByRole('tab', {name, exact:true});
   const text = () => page.getByRole('tabpanel').locator('.result-text').textContent();
   const longA = '甲引擎开头\n' + '这是一行较长的译文，滚动之后再切换到其他引擎。\n'.repeat(25) + '甲引擎完整结尾';

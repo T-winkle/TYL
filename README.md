@@ -13,7 +13,7 @@
   <a href="https://github.com/T-winkle/TYL/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/T-winkle/TYL/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="Windows 10 / 11" src="https://img.shields.io/badge/Windows-10%20%2F%2011-4f64ad?logo=windows11&logoColor=white">
   <a href="#macos-预览版"><img alt="macOS 预览版" src="https://img.shields.io/badge/macOS-Preview-4f64ad?logo=apple&logoColor=white"></a>
-  <img alt="Release beta" src="https://img.shields.io/badge/release-0.1.0--beta.8-4f64ad">
+  <img alt="Release beta" src="https://img.shields.io/badge/release-0.1.0--beta.9-4f64ad">
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-263238"></a>
 </p>
 

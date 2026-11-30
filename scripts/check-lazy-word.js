@@ -3,9 +3,9 @@ async (page) => {
   await page.setViewportSize({width:560,height:420});
   const check = (ok, label) => { if (!ok) throw Error(label); };
   const present = (id, mode = 'tabs') => page.evaluate(async ({id, mode}) => {
-    await window.__tylPreview.emit('tyl://captured', {request_id:id,text:'consider',source:{kind:'uia'},elapsed_ms:0,target_exe:'fixture',engines:['bing','youdao','llm'],result_display:mode,grow_upward:false,theme:'light',color_scheme:'indigo',show_source:false,is_word:true,dictionary:true,can_replace:false});
+    await window.__tylPreview.emit('tyl://captured', {request_id:id, translation_revision:0,text:'consider',source:{kind:'uia'},elapsed_ms:0,target_exe:'fixture',engines:['bing','youdao','llm'],result_display:mode,grow_upward:false,theme:'light',color_scheme:'indigo',show_source:false,is_word:true,dictionary:true,can_replace:false});
   }, {id,mode});
-  const event = (id, phase, text = '') => page.evaluate(async ({id,phase,text}) => window.__tylPreview.emit('tyl://translate',{request_id:id,service:'dict',phase,text}),{id,phase,text});
+  const event = (id, phase, text = '') => page.evaluate(async ({id,phase,text}) => window.__tylPreview.emit('tyl://translate',{request_id:id, translation_revision:0,service:'dict',phase,text}),{id,phase,text});
   const dict = id => event(id,'dict',JSON.stringify({word:'consider',phonetic_uk:null,phonetic_us:null,senses:[{pos:'v.',definitions:['仔细考虑']}]}));
   const requested = id => page.evaluate(id => window.__tylPreview.calls.filter(c => c.command === 'translate_one' && c.args.request_id === id).map(c => c.args.engine),id);
   const engineTab = () => page.getByRole('tab',{name:'引擎译文',exact:true});
