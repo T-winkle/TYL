@@ -30,6 +30,8 @@ pub struct Selection {
     pub target: usize,
     pub x: i32,
     pub y: i32,
+    #[cfg(target_os = "windows")]
+    pub release_overlay: Option<usize>,
 }
 
 impl Selection {
@@ -153,6 +155,8 @@ mod tests {
             target: 1,
             x: 20,
             y: 10,
+            #[cfg(target_os = "windows")]
+            release_overlay: None,
         };
         assert!(!start.completes(start, false));
         assert!(start.completes(start, true));

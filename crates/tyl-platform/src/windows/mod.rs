@@ -79,16 +79,17 @@ impl WinCapture {
     /// Runs the chain and returns a full outcome (used by CLI `--verbose`
     /// and app telemetry); `capture()` wraps it.
     pub fn capture_detailed(&self, anchor: &CaptureAnchor, deadline: Duration) -> CaptureOutcome {
-        self.capture_with_guard(anchor, deadline, None)
+        self.capture_with_guard(anchor, deadline, None, None)
     }
 
     pub fn capture_mouse_selection(
         &self,
         anchor: &CaptureAnchor,
         deadline: Duration,
+        release_overlay: Option<usize>,
         current: impl Fn() -> bool,
     ) -> CaptureOutcome {
-        self.capture_with_guard(anchor, deadline, Some(&current))
+        self.capture_with_guard(anchor, deadline, Some(&current), release_overlay)
     }
 
     fn capture_with_guard(
@@ -96,6 +97,7 @@ impl WinCapture {
         anchor: &CaptureAnchor,
         deadline: Duration,
         mouse: Option<&dyn Fn() -> bool>,
+        release_overlay: Option<usize>,
     ) -> CaptureOutcome {
         let plan = (self.plan_for)(anchor.target_exe.as_deref());
         let uia_budget = deadline.min(Duration::from_millis(300));
@@ -103,7 +105,10 @@ impl WinCapture {
         match plan {
             ChannelPlan::ClipboardOnly => {}
             ChannelPlan::UiaOnly | ChannelPlan::UiaThenClipboard => {
-                match self.uia.capture_at(mouse.and(anchor.cursor), uia_budget) {
+                match self
+                    .uia
+                    .capture_at(mouse.and(anchor.cursor), release_overlay, uia_budget)
+                {
                     Ok(t) => return CaptureOutcome::Primary(t),
                     Err(e @ CaptureError::FallbackDisabled(_)) if mouse.is_some() => {
                         return CaptureOutcome::Failed(e)

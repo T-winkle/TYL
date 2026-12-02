@@ -27,7 +27,7 @@ use tyl_core::{CaptureAnchor, CaptureError, CaptureSource, CapturedText, TextCap
 
 use super::uia_selection::{
     focused_control_editable, read_selection, selection_editable, selection_identity,
-    OwnedSafeArray,
+    OwnedSafeArray, WPS_PDF_VIEW_CLASS,
 };
 use windows::core::Interface;
 use windows::Win32::System::Com::{
@@ -35,7 +35,7 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationTextRange,
+    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextRange,
 };
 
 /// Give up on the UIA channel after this long (caller-side deadline).
@@ -46,6 +46,7 @@ const HARD_HANG_RECOVERY: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 struct MouseQuery {
     point: tyl_core::locator::Point,
+    release_overlay: Option<usize>,
     text_target: Arc<AtomicBool>,
 }
 
@@ -193,22 +194,30 @@ fn pump_messages() {
 }
 
 /// The actual UIA query — STA thread only.
-fn mouse_text_target(
-    uia: &IUIAutomation,
-    point: tyl_core::locator::Point,
-) -> Result<bool, CaptureError> {
+fn mouse_text_target(uia: &IUIAutomation, mouse: &MouseQuery) -> Result<bool, CaptureError> {
     use windows::Win32::{
         Foundation::POINT,
         UI::{Accessibility::*, WindowsAndMessaging::*},
     };
     unsafe {
-        let Ok(hit) = uia.ElementFromPoint(POINT {
-            x: point.x,
-            y: point.y,
-        }) else {
-            return Ok(false);
+        let point = POINT {
+            x: mouse.point.x,
+            y: mouse.point.y,
         };
         let Ok(focus) = uia.GetFocusedElement() else {
+            return Ok(false);
+        };
+        // A toolbar that appeared over the release point hides the original
+        // hit from UIA. Use the focused WPS view in its place only for this
+        // observed overlay, after checking ownership and the view bounds.
+        let hit = if mouse
+            .release_overlay
+            .is_some_and(|overlay| owned_wps_view_at(&focus, point, overlay))
+        {
+            focus.clone()
+        } else if let Ok(hit) = uia.ElementFromPoint(point) {
+            hit
+        } else {
             return Ok(false);
         };
         let Ok(pid) = hit.CurrentProcessId() else {
@@ -244,13 +253,10 @@ fn mouse_text_target(
         {
             return Ok(true);
         }
-        // WPS Writer exposes its document as a Group without TextPattern or
-        // a standard I-beam. Only trust the document view when the mouse hit
-        // is the same UIA element as the current keyboard focus.
-        if role == UIA_GroupControlTypeId
-            && hit
-                .CurrentClassName()
-                .is_ok_and(|class| class == "KxWpsView")
+        // WPS Writer and WPS PDF expose their document views as different
+        // Group controls instead of TextPattern providers. Require the mouse
+        // hit and keyboard focus to agree so unrelated groups never qualify.
+        if is_wps_document_view(&hit, role)
             && uia
                 .CompareElements(&hit, &focus)
                 .is_ok_and(|same| same.as_bool())
@@ -273,13 +279,59 @@ fn mouse_text_target(
     }
 }
 
+fn is_wps_document_view(
+    element: &IUIAutomationElement,
+    role: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID,
+) -> bool {
+    use windows::Win32::UI::Accessibility::UIA_GroupControlTypeId;
+    role == UIA_GroupControlTypeId
+        && unsafe { element.CurrentClassName() }
+            .is_ok_and(|class| class == "KxWpsView" || class == WPS_PDF_VIEW_CLASS)
+}
+
+fn owned_wps_view_at(
+    focus: &IUIAutomationElement,
+    point: windows::Win32::Foundation::POINT,
+    release_overlay: usize,
+) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let overlay = GetAncestor(WindowFromPoint(point), GA_ROOT);
+        if overlay.0 as usize != release_overlay {
+            return false;
+        }
+        let owner = GetAncestor(overlay, GA_ROOTOWNER);
+        if owner.is_invalid() || owner == overlay || owner != GetForegroundWindow() {
+            return false;
+        }
+        let mut owner_pid = 0;
+        let mut overlay_pid = 0;
+        GetWindowThreadProcessId(owner, Some(&mut owner_pid));
+        GetWindowThreadProcessId(overlay, Some(&mut overlay_pid));
+        // WPS can host both the toolbar and its document provider in a
+        // different process from the foreground window that owns the toolbar.
+        focus
+            .CurrentProcessId()
+            .is_ok_and(|pid| pid != 0 && (pid as u32 == owner_pid || pid as u32 == overlay_pid))
+            && focus
+                .CurrentControlType()
+                .is_ok_and(|role| is_wps_document_view(focus, role))
+            && focus.CurrentBoundingRectangle().is_ok_and(|rect| {
+                point.x >= rect.left
+                    && point.x < rect.right
+                    && point.y >= rect.top
+                    && point.y < rect.bottom
+            })
+    }
+}
+
 fn capture_via_uia(
     uia: &IUIAutomation,
     mouse: Option<MouseQuery>,
 ) -> Result<CapturedText, CaptureError> {
     let start = Instant::now();
     if let Some(mouse) = &mouse {
-        if !mouse_text_target(uia, mouse.point)? {
+        if !mouse_text_target(uia, mouse)? {
             return Err(CaptureError::Channel(
                 "mouse text target unavailable".into(),
             ));
@@ -367,16 +419,18 @@ impl UiaCapture {
         _anchor: &CaptureAnchor,
         deadline: Duration,
     ) -> Result<CapturedText, CaptureError> {
-        self.capture_at(None, deadline)
+        self.capture_at(None, None, deadline)
     }
 
     pub(super) fn capture_at(
         &self,
         mouse: Option<tyl_core::locator::Point>,
+        release_overlay: Option<usize>,
         deadline: Duration,
     ) -> Result<CapturedText, CaptureError> {
         let mouse = mouse.map(|point| MouseQuery {
             point,
+            release_overlay,
             text_target: Arc::new(AtomicBool::new(false)),
         });
         let deadline = deadline.min(UIA_SOFT_DEADLINE);

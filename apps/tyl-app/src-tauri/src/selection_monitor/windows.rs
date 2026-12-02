@@ -38,10 +38,11 @@ unsafe extern "system" fn mouse(code: i32, msg: WPARAM, param: LPARAM) -> LRESUL
                 h.last = None;
                 return;
             }
-            let point = Selection {
+            let mut point = Selection {
                 target: root.0 as usize,
                 x: data.pt.x,
                 y: data.pt.y,
+                release_overlay: None,
             };
             match msg_id {
                 WM_LBUTTONDOWN => {
@@ -56,7 +57,20 @@ unsafe extern "system" fn mouse(code: i32, msg: WPARAM, param: LPARAM) -> LRESUL
                     h.last = Some((point, data.time));
                     h.input.down(point);
                 }
-                WM_LBUTTONUP => h.input.up(point, h.double),
+                WM_LBUTTONUP => {
+                    if let Some(start) = h.input.start.filter(|start| start.target != point.target)
+                    {
+                        // A selection toolbar can appear before the mouse comes up,
+                        // even from a different process. The window that received
+                        // the press must still be foreground and own the toolbar.
+                        let owner = GetAncestor(root, GA_ROOTOWNER);
+                        if owner.0 as usize == start.target && owner == GetForegroundWindow() {
+                            point.release_overlay = Some(point.target);
+                            point.target = start.target;
+                        }
+                    }
+                    h.input.up(point, h.double);
+                }
                 _ => {
                     h.last = None;
                     h.input.outside();

@@ -566,11 +566,15 @@ fn run_capture_and_show(
     let started = std::time::Instant::now();
     let timeout = Duration::from_millis(800);
     #[cfg(target_os = "windows")]
-    let outcome = if selection.is_some() {
+    let outcome = if let Some(point) = selection {
+        let same_window = || crate::selection_monitor::foreground() == point.target;
+        if !same_window() {
+            return Ok(());
+        }
         pipeline
             .capture
-            .capture_mouse_selection(&anchor, timeout, || {
-                current() && target_window == crate::desktop_actions::foreground()
+            .capture_mouse_selection(&anchor, timeout, point.release_overlay, || {
+                current() && same_window() && target_window == crate::desktop_actions::foreground()
             })
     } else {
         pipeline.capture.capture_detailed(&anchor, timeout)

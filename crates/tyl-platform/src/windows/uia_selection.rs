@@ -9,8 +9,11 @@ use windows::Win32::System::Variant::{VARENUM, VARIANT, VT_BOOL, VT_EMPTY, VT_I4
 use windows::Win32::UI::Accessibility::{
     IUIAutomation, IUIAutomationElement, IUIAutomationTextEditPattern, IUIAutomationTextPattern,
     IUIAutomationTextRange, IUIAutomationValuePattern, UIA_EditControlTypeId,
-    UIA_IsReadOnlyAttributeId, UIA_TextEditPatternId, UIA_TextPatternId, UIA_ValuePatternId,
+    UIA_GroupControlTypeId, UIA_IsReadOnlyAttributeId, UIA_TextEditPatternId, UIA_TextPatternId,
+    UIA_ValuePatternId,
 };
+
+pub(super) const WPS_PDF_VIEW_CLASS: &str = "KxPdfView";
 
 /// Recover a selection cleared on blur, but only in the focused, positively
 /// editable TextPattern provider, with one exact occurrence and no new selection.
@@ -109,8 +112,8 @@ pub struct TextSelection {
 }
 
 /// Probe the focused control itself when text had to be captured through the
-/// clipboard. ValuePattern and TextEditPattern are capability signals; class
-/// names, localized role strings and process allowlists are intentionally not used.
+/// clipboard. ValuePattern and TextEditPattern provide capability signals;
+/// application-specific class names never grant write access.
 pub fn focused_control_editable(uia: &IUIAutomation) -> Option<bool> {
     unsafe {
         let mut element = uia.GetFocusedElement().ok()?;
@@ -124,6 +127,15 @@ pub fn focused_control_editable(uia: &IUIAutomation) -> Option<bool> {
             }
             if element.CurrentIsEnabled().ok().map(|v| v.as_bool()) == Some(false)
                 || element.CurrentIsPassword().ok().map(|v| v.as_bool()) == Some(true)
+            {
+                return Some(false);
+            }
+            // A selection on the PDF page is not a verifiable editable range.
+            // A focused text editing control is checked before reaching this view.
+            if element.CurrentControlType().ok() == Some(UIA_GroupControlTypeId)
+                && element
+                    .CurrentClassName()
+                    .is_ok_and(|class| class == WPS_PDF_VIEW_CLASS)
             {
                 return Some(false);
             }
