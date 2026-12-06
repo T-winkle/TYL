@@ -204,12 +204,18 @@ pub fn focused_selection(uia: &IUIAutomation) -> Result<TextSelection, String> {
 pub(super) fn read_selection(
     uia: &IUIAutomation,
 ) -> Result<Option<TextSelection>, tyl_core::CaptureError> {
+    let owner = unsafe { uia.GetFocusedElement() }
+        .map_err(|_| tyl_core::CaptureError::NoText("无法读取焦点控件".into()))?;
+    read_selection_from(uia, owner)
+}
+
+pub(super) fn read_selection_from(
+    uia: &IUIAutomation,
+    mut owner: IUIAutomationElement,
+) -> Result<Option<TextSelection>, tyl_core::CaptureError> {
     use tyl_core::CaptureError;
     let unreadable = |why: &str| CaptureError::NoText(why.into());
     unsafe {
-        let mut owner = uia
-            .GetFocusedElement()
-            .map_err(|_| unreadable("无法读取焦点控件"))?;
         let pid = owner
             .CurrentProcessId()
             .map_err(|_| unreadable("无法确认原编辑器"))?;
@@ -228,31 +234,8 @@ pub(super) fn read_selection(
             if let Ok(pattern) =
                 owner.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
             {
-                let ranges = pattern
-                    .GetSelection()
-                    .map_err(|_| unreadable("无法读取选区"))?;
-                let count = ranges
-                    .Length()
-                    .map_err(|_| unreadable("无法读取选区数量"))?;
-                for index in 0..count {
-                    let range = ranges
-                        .GetElement(index)
-                        .map_err(|_| unreadable("无法读取选区"))?;
-                    let text = range
-                        .GetText(-1)
-                        .map_err(|_| unreadable("无法读取选中文本"))?
-                        .to_string();
-                    if !text.trim().is_empty() {
-                        return Ok(Some(TextSelection {
-                            owner,
-                            range,
-                            text,
-                            count,
-                        }));
-                    }
-                }
                 // An explicit empty selection must not fall through to a parent's stale selection.
-                return Ok(None);
+                return read_pattern_selection(owner, &pattern);
             }
             if depth == 3 {
                 break;
@@ -270,6 +253,40 @@ pub(super) fn read_selection(
         }
     }
     Err(unreadable("此应用未提供可验证的选区，请复制译文后粘贴"))
+}
+
+pub(super) fn read_pattern_selection(
+    owner: IUIAutomationElement,
+    pattern: &IUIAutomationTextPattern,
+) -> Result<Option<TextSelection>, tyl_core::CaptureError> {
+    use tyl_core::CaptureError;
+    let unreadable = |why: &str| CaptureError::NoText(why.into());
+    unsafe {
+        let ranges = pattern
+            .GetSelection()
+            .map_err(|_| unreadable("无法读取选区"))?;
+        let count = ranges
+            .Length()
+            .map_err(|_| unreadable("无法读取选区数量"))?;
+        for index in 0..count {
+            let range = ranges
+                .GetElement(index)
+                .map_err(|_| unreadable("无法读取选区"))?;
+            let text = range
+                .GetText(-1)
+                .map_err(|_| unreadable("无法读取选中文本"))?
+                .to_string();
+            if !text.trim().is_empty() {
+                return Ok(Some(TextSelection {
+                    owner,
+                    range,
+                    text,
+                    count,
+                }));
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// An explicit read-only flag always wins. Missing range attributes

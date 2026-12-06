@@ -8,15 +8,24 @@ const theme = query.get("theme") ?? "light";
 const colorScheme = query.get("scheme") ?? "indigo";
 const language = query.get("lang") ?? "zh-CN";
 const scenario = query.get("case") ?? "dict";
+const compareAi = query.get("compareAi") === "true";
 const engines = query.get("allEngines") === "true"
-  ? ["bing", "youdao", "yandex", "iciba", "google", "mymemory", "llm"]
+  ? ["bing", "youdao", "yandex", "iciba", "google", "mymemory", "llm:fixture-a"]
   : ["bing", "youdao"];
+if (compareAi) {
+  if (!engines.includes("llm:fixture-a")) engines.push("llm:fixture-a");
+  engines.push("llm:fixture-b");
+}
+const engineNames = { "llm:fixture-a": compareAi ? "直译模型" : "AI", "llm:fixture-b": "润色模型" };
 const cfg = {
   language,
   hotkey: "alt+t",
   trigger_mode: "hotkey",
   engines,
   result_display: "tabs",
+  remember_last_engine: query.get("rememberLast") === "true",
+  stacked_request: "parallel",
+  language_routing: { mode: "smart", primary: "zh-CN", secondary: "en", source: "en", target: "zh-CN" },
   theme,
   color_scheme: colorScheme,
   show_source: query.get("sourceText") === "true",
@@ -24,15 +33,20 @@ const cfg = {
   gpu_acceleration: false,
   log_level: "info",
   proxy: { mode: "system", url: "" },
-  llm: {
-    enabled: false,
+  llm_models: [{
+    id: "llm:fixture-a",
+    name: engineNames["llm:fixture-a"],
     api_key: "",
     base_url: "https://api.openai.com/v1",
     model: "gpt-4o-mini",
-  },
+  }],
 };
 const calls: { command: string; args: unknown }[] = [];
-Object.assign(window, { __tylPreview: { calls, emit } });
+const eager: { request_id: number; engine: string }[] = [];
+let capturedId = 41;
+let rememberedEngine = query.get("lastEngine") ?? "";
+let currentEngines: string[] = [];
+Object.assign(window, { __tylPreview: { calls, emit, eager, capture: showCapture } });
 mockIPC(
   (command, args) => {
     calls.push({ command, args });
@@ -40,8 +54,27 @@ mockIPC(
     if (command === "get_settings") return structuredClone(cfg);
     if (command === "get_autostart") return false;
     if (command === "test_llm") return query.get("testError") === "true" ? Promise.reject("AI HTTP 401：API Key 无效或已过期") : 200;
+    if (command === "update_ai_model") {
+      const edit = args?.edit;
+      if (edit?.action === "save") {
+        const model = edit.model;
+        const index = cfg.llm_models.findIndex((item) => item.id === model.id);
+        if (index < 0) {
+          cfg.llm_models.push(model);
+          cfg.engines = [...cfg.engines, model.id];
+        } else cfg.llm_models[index] = model;
+      } else if (edit?.action === "remove") {
+        if (cfg.engines.length === 1 && cfg.engines[0] === edit.id) throw new Error("至少需要启用一个翻译引擎");
+        cfg.engines = cfg.engines.filter((engine) => engine !== edit.id);
+        cfg.llm_models = cfg.llm_models.filter((model) => model.id !== edit.id);
+      }
+      return structuredClone({ models: cfg.llm_models, engines: cfg.engines });
+    }
     if (command === "get_gpu_status") return { requested: false, software: true, external_override: false };
     if (command === "save_settings") Object.assign(cfg, args?.settings);
+    if (command === "hide_popup") return emit("tyl://popup-hidden", {});
+    if (command === "remember_engine_tab" && cfg.remember_last_engine && args?.request_id === capturedId
+      && typeof args.engine === "string" && currentEngines.includes(args.engine)) rememberedEngine = args.engine;
     if (command === "replace_selection" && query.get("replaceHidden") === "true")
       return emit("tyl://popup-hidden", {}).then(() => {
         throw new Error("原选区已变化，请重新划词后再替换");
@@ -58,7 +91,9 @@ mockIPC(
             translation_revision: args?.translation_revision,
             service: args?.engine,
             phase: "done",
-            text: "这是切换标签后按需请求的译文。",
+            text: compareAi && args?.engine === "llm:fixture-a" ? "直译模型：准确传达原文。"
+              : compareAi && args?.engine === "llm:fixture-b" ? "润色模型：用自然的中文表达原意。"
+              : "这是切换标签后按需请求的译文。",
           }),
         120,
       );
@@ -70,20 +105,36 @@ if (query.get("page") === "settings") {
 } else {
   await import("./src/popup/main");
   await new Promise((resolve) => setTimeout(resolve, 100));
-  const isWord = scenario === "dict";
+  await showCapture();
+}
+
+async function showCapture({ word, enabled }: { word?: boolean; enabled?: string[] } = {}) {
+  const request_id = ++capturedId;
+  const viewEngines = currentEngines = enabled ?? engines;
+  const isWord = word ?? scenario === "dict";
+  const layout = scenario === "stacked" || scenario === "on-demand" ? "stacked" : "tabs";
+  const remember = layout === "tabs" && cfg.remember_last_engine;
+  const initial = remember && viewEngines.includes(rememberedEngine) ? rememberedEngine : viewEngines[0];
   const original =
     scenario === "short"
       ? "  Good design matters.  "
       : "  Well-designed tools should help people read with less effort.\nThey should preserve the meaning of the original text while making the translation clear, natural, and easy to understand.  ";
   await emit("tyl://captured", {
-    request_id: 42,
+    request_id,
     translation_revision: 0,
     text: isWord ? "consider" : original.trim().replace("\n", " "),
     source: { kind: query.get("source") ?? "uia", restored: true },
     elapsed_ms: 34,
     target_exe: "notepad",
-    engines,
-    result_display: scenario === "stacked" ? "stacked" : "tabs",
+    engines: viewEngines,
+    engine_names: engineNames,
+    result_display: layout,
+    initial_engine: initial,
+    remember_last_engine: remember,
+    stacked_request: scenario === "on-demand" ? "on_demand" : "parallel",
+    source_language: "auto",
+    detected_source_language: "en",
+    target_language: "zh-CN",
     grow_upward: false,
     theme,
     color_scheme: colorScheme,
@@ -99,7 +150,7 @@ if (query.get("page") === "settings") {
       : "设计出色的工具应当帮助人们更轻松地阅读。在保留原文含义的同时，让译文清晰、自然、易于理解。\n\n界面应根据内容自动调整高度，将更多空间留给翻译结果。用户可以随时展开原文、切换翻译引擎，或直接复制译文继续工作。";
   if (isWord) {
     await emit("tyl://translate", {
-      request_id: 42,
+      request_id,
       translation_revision: 0,
       service: "dict",
       phase: "dict",
@@ -123,18 +174,23 @@ if (query.get("page") === "settings") {
       }),
     });
   }
-  for (const service of isWord ? [] : scenario === "stacked" ? engines : ["bing"]) {
+  const requested = isWord ? [] : scenario === "stacked" ? viewEngines : initial ? [initial] : [];
+  for (const service of requested) {
+    eager.push({ request_id, engine: service });
     await emit("tyl://translate", {
-      request_id: 42,
+      request_id,
       translation_revision: 0,
       service,
       phase: scenario === "error" ? "error" : "done",
       text:
         scenario === "error"
           ? "network timeout"
+          : compareAi && service === "llm:fixture-a" ? "直译模型：准确传达原文。"
+          : compareAi && service === "llm:fixture-b" ? "润色模型：用自然的中文表达原意。"
           : scenario === "long"
             ? translation.repeat(6)
             : translation,
     });
   }
+  return request_id;
 }

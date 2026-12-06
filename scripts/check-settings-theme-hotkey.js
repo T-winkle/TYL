@@ -5,6 +5,7 @@ async (page) => {
   await page.getByRole('button',{name:'通用',exact:true}).click();
   check(await page.getByText('主题色',{exact:true}).isVisible(),'theme color label');
   check(await page.getByText('品牌配色',{exact:true}).count() === 0,'old palette label removed');
+  await page.getByRole('button',{name:'取词',exact:true}).click();
   check(await page.getByRole('button',{name:'Alt+T',exact:true}).isVisible(),'default hotkey title case');
   const shortcut = page.getByRole('radio', {name:'快捷键翻译', exact:true});
   const automatic = page.getByRole('radio', {name:'划词自动翻译', exact:true});
@@ -17,6 +18,7 @@ async (page) => {
     command === 'save_settings' && args.settings.trigger_mode === 'automatic' && args.settings.hotkey === 'alt+t'));
   await page.evaluate(() => window.__tylPreview.emit('tyl://trigger-mode', 'hotkey'));
   await page.getByText('触发组合键', {exact:true}).waitFor();
+  await page.getByRole('button',{name:'通用',exact:true}).click();
   const select = page.getByLabel('日志等级');
   await select.scrollIntoViewIfNeeded();
   const geometry = await page.locator('.log-level-wrap').evaluate((wrap) => {

@@ -127,11 +127,14 @@ button:disabled {
   background: transparent;
 }
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
+  /* Settings keeps its short control feedback; the translation popup still follows the OS. */
+  :root:not([data-window="settings"]) *,
+  :root:not([data-window="settings"]) *::before,
+  :root:not([data-window="settings"]) *::after {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
+  }
+  *, *::before, *::after {
     scroll-behavior: auto !important;
   }
 }

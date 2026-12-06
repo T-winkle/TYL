@@ -122,7 +122,7 @@ fn main() {
         "设置已加载: 热键={} 代理模式={} AI引擎={}",
         cfg.hotkey,
         cfg.proxy.mode,
-        cfg.engines.iter().any(|e| e == "llm")
+        cfg.engines.iter().filter(|e| settings::is_ai_id(e)).count()
     ));
 
     // 预热：COM/OLE/UIA 惰性初始化前置到启动期（防首次取词慢+快照缺格式）。
@@ -147,6 +147,8 @@ fn main() {
         .manage(ReadyFlag(AtomicBool::new(false)))
         .invoke_handler(tauri::generate_handler![
             commands::hide_popup,
+            commands::remember_engine_tab,
+            commands::open_project_page,
             commands::translate_one,
             commands::fit_popup_height,
             commands::speak,
@@ -156,6 +158,7 @@ fn main() {
             commands::replace_selection,
             commands::get_settings,
             commands::test_llm,
+            commands::update_ai_model,
             gpu::get_gpu_status,
             commands::save_settings,
             commands::get_autostart,

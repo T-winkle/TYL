@@ -1,4 +1,5 @@
 import {
+  batch,
   createSignal,
   onCleanup,
   onMount,
@@ -35,7 +36,11 @@ interface CapturedPayload {
   elapsed_ms: number;
   target_exe: string | null;
   engines: string[];
+  engine_names?: Record<string, string>;
   result_display: "tabs" | "stacked";
+  initial_engine?: string | null;
+  remember_last_engine?: boolean;
+  stacked_request?: "parallel" | "on_demand";
   source_language: SourceLanguage;
   detected_source_language: SourceLanguage;
   target_language: TranslationLanguage;
@@ -71,7 +76,7 @@ interface EngineState {
   text: string;
   error?: string;
 }
-function engineLabel(id: string) {
+function builtinEngineLabel(id: string) {
   return {
     bing: tr("必应", "Bing"),
     youdao: tr("有道", "Youdao"),
@@ -80,7 +85,7 @@ function engineLabel(id: string) {
     mymemory: "MyMemory",
     google: "Google",
     llm: "AI",
-  }[id] ?? id;
+  }[id] ?? (id.startsWith("llm:") ? "AI" : id);
 }
 
 export function Popup() {
@@ -130,12 +135,17 @@ export function Popup() {
     dragOrigin = { x: event.clientX, y: event.clientY };
   };
   const engineIds = () => captured()?.engines ?? [];
+  const engineLabel = (id: string) => captured()?.engine_names?.[id] ?? builtinEngineLabel(id);
   const displayedSourceLanguage = () =>
     sourceLanguage() === "auto" ? detectedSourceLanguage() : sourceLanguage();
   const current = () => engines().find((e) => e.service === active());
   const dictionaryView = () => (dictPending() || Boolean(dict())) && !wordTranslations();
   const stacked = () =>
     !dictionaryView() && captured()?.result_display === "stacked";
+  const onDemandStack = () =>
+    captured()?.result_display === "stacked" && captured()?.stacked_request === "on_demand";
+  const parallelStack = () => captured()?.result_display === "stacked" && !onDemandStack();
+  const resultExpanded = (id: string) => onDemandStack() ? active() === id : !collapsed().has(id);
   const longSource = () => (captured()?.text.length ?? 0) > 100;
   const resultText = () => (dictionaryView() ? "" : (current()?.text ?? ""));
   const allResults = () =>
@@ -312,6 +322,7 @@ export function Popup() {
         : [...prev, next];
     });
     if (
+      captured()?.result_display === "tabs" &&
       p.phase === "done" &&
       p.service !== active() &&
       current()?.status === "error"
@@ -342,7 +353,8 @@ export function Popup() {
     document.title = tr("TYL 划词翻译", "TYL Selection Translator");
     applyTheme(payload.theme ?? "system", payload.color_scheme ?? "indigo");
     setEngines([]);
-    setActive(payload.engines?.[0] ?? "");
+    setActive(payload.initial_engine && payload.engines.includes(payload.initial_engine)
+      ? payload.initial_engine : payload.engines[0] ?? "");
     setDict(null);
     setDictPending(payload.is_word && payload.dictionary !== false);
     setWordTranslations(false);
@@ -408,15 +420,15 @@ export function Popup() {
     setDictPending(false);
     setWordTranslations(true);
     setEngines([]);
-    const first = engineIds()[0] ?? "";
-    setActive(first);
+    const selected = active() || engineIds()[0] || "";
+    setActive(selected);
     setCollapsed(new Set<string>());
-    if (captured()?.result_display === "stacked") {
+    if (parallelStack()) {
       engineIds().forEach((service) =>
         requestEngine(service, source, target, nextRevision),
       );
-    } else if (first) {
-      requestEngine(first, source, target, nextRevision);
+    } else if (selected) {
+      requestEngine(selected, source, target, nextRevision);
     }
   };
   const swapLanguages = () => {
@@ -427,11 +439,6 @@ export function Popup() {
   const switchEngine = (service: string) => {
     setActive(service);
     ensureEngine(service);
-    requestAnimationFrame(() => {
-      engineTabsEl
-        ?.querySelector<HTMLButtonElement>(`button[data-engine="${CSS.escape(service)}"]`)
-        ?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
-    });
   };
   const scrollEngineTabs = (event: WheelEvent) => {
     const tabs = engineTabsEl;
@@ -445,13 +452,19 @@ export function Popup() {
   };
   const showWordTranslations = () => {
     setWordTranslations(true);
-    if (captured()?.result_display === "stacked") {
+    if (parallelStack()) {
       engineIds().forEach(ensureEngine);
     } else {
-      ensureEngine(active() || engineIds()[0]);
+      const service = active() || engineIds()[0];
+      if (service) switchEngine(service);
     }
   };
   const toggleResult = (service: string) => {
+    if (onDemandStack()) {
+      if (active() === service) setActive("");
+      else switchEngine(service);
+      return;
+    }
     setCollapsed((previous) => {
       const next = new Set(previous);
       if (next.has(service)) next.delete(service);
@@ -459,6 +472,20 @@ export function Popup() {
       return next;
     });
   };
+  createEffect(() => {
+    const payload = captured();
+    const service = active();
+    if (!payload || payload.result_display !== "tabs" || !service || !visible() || dictionaryView()) return;
+    if (payload.remember_last_engine) {
+      void invoke("remember_engine_tab", { request_id: payload.request_id, engine: service }).catch(() => {});
+    }
+    const frame = requestAnimationFrame(() => {
+      engineTabsEl
+        ?.querySelector<HTMLButtonElement>(`button[data-engine="${CSS.escape(service)}"]`)
+        ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
+    onCleanup(() => window.cancelAnimationFrame(frame));
+  });
   createEffect(() => {
     void engines();
     void dict();
@@ -533,7 +560,7 @@ export function Popup() {
         e.key.toLowerCase() === "c" &&
         !window.getSelection()?.toString()
       ) {
-        const text = stacked() ? allResults() : resultText();
+        const text = stacked() && parallelStack() ? allResults() : resultText();
         if (text) {
           e.preventDefault();
           void copy(text);
@@ -560,7 +587,7 @@ export function Popup() {
     );
     unlisteners.push(
       await listen<CapturedPayload>("tyl://captured", (e) =>
-        present(e.payload),
+        batch(() => present(e.payload)),
       ),
     );
     unlisteners.push(
@@ -810,34 +837,30 @@ export function Popup() {
                       {(id) => {
                         const state = () =>
                           engines().find((e) => e.service === id);
+                        const expanded = () => resultExpanded(id);
+                        const displayStatus = () => state()?.status ?? (expanded() ? "loading" : undefined);
                         return (
                           <article
                             class="result-card"
-                            classList={{ collapsed: collapsed().has(id) }}
+                            data-engine={id}
+                            classList={{ collapsed: !expanded() }}
                           >
                             <header class="result-head">
-                              <span class="result-engine">
-                                <span
-                                  class="engine-status"
-                                  data-status={state()?.status ?? "loading"}
-                                />
-                                {engineLabel(id)}
-                              </span>
-                              <span class="result-state">
-                                {statusLabel(state()?.status)}
-                              </span>
                               <button
-                                class="icon-button collapse-button"
-                                classList={{ collapsed: collapsed().has(id) }}
-                                title={
-                                  collapsed().has(id) ? tr("展开结果", "Expand result") : tr("折叠结果", "Collapse result")
-                                }
-                                aria-label={`${collapsed().has(id) ? tr("展开", "Expand") : tr("折叠", "Collapse")} ${engineLabel(id)} ${tr("译文", "translation")}`}
-                                aria-expanded={!collapsed().has(id)}
+                                type="button"
+                                class="result-toggle"
+                                aria-label={`${expanded() ? tr("折叠", "Collapse") : tr("展开", "Expand")} ${engineLabel(id)} ${tr("译文", "translation")}`}
+                                aria-expanded={expanded()}
                                 onClick={() => toggleResult(id)}
                               >
-                                <Icon name="chevron" size={14} />
+                                <span class="result-engine">
+                                  <span class="engine-status" data-status={displayStatus() ?? "idle"} />
+                                  <span class="engine-name" title={engineLabel(id)}>{engineLabel(id)}</span>
+                                </span>
+                                <span class="result-state">{statusLabel(displayStatus())}</span>
+                                <span class="result-toggle-icon"><Icon name="chevron" size={14} /></span>
                               </button>
+                              <Show when={!onDemandStack() || expanded()}>
                               <button
                                 class="icon-button"
                                 title={`${tr("复制", "Copy")} ${engineLabel(id)} ${tr("译文", "translation")}`}
@@ -866,8 +889,9 @@ export function Popup() {
                               >
                                 <Icon name="replace" size={15} />
                               </button>
+                              </Show>
                             </header>
-                            <Show when={!collapsed().has(id)}>
+                            <Show when={expanded()}>
                               <div class="result-body">
                                 <EngineContent state={state()} />
                               </div>
@@ -903,7 +927,7 @@ export function Popup() {
                               "idle"
                             }
                           />
-                          {engineLabel(id)}
+                          <span class="engine-name" title={engineLabel(id)}>{engineLabel(id)}</span>
                         </button>
                       )}
                     </For>
@@ -1084,6 +1108,7 @@ function EngineContent(props: { state?: EngineState }) {
   );
 }
 function statusLabel(status?: EngineState["status"]) {
+  if (!status) return tr("未请求", "Not requested");
   return status === "done"
     ? tr("翻译完成", "Complete")
     : status === "error"

@@ -1,4 +1,5 @@
 import {
+  batch,
   createSignal,
   createEffect,
   onCleanup,
@@ -11,10 +12,13 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Icon, type IconName } from "../shared/Icon";
+import { AddAiEngineButton } from "./AddAiEngineButton";
+import { AiModelDialog, DeleteAiModelDialog, modelLabel, modelReady, newModel, type AiModel, type AiModelEdit, type AiModelUpdate } from "./AiModels";
+import { Switch, SWITCH_SLIDE_MS } from "./Switch";
 import { Logo } from "../shared/Logo";
 import { applyTheme, type ColorScheme, type Theme } from "../shared/theme";
 import { installContextMenuGuard } from "../shared/contextMenu";
-import { isMac } from "../shared/platform";
+import { isMac, isWindows } from "../shared/platform";
 import {
   applyLanguage,
   localizedError,
@@ -27,12 +31,6 @@ import {
   type TranslationLanguage,
 } from "../shared/languages";
 
-interface Llm {
-  enabled: boolean;
-  base_url: string;
-  api_key: string;
-  model: string;
-}
 interface Proxy {
   mode: string; // "off" | "system" | "manual"
   url: string;
@@ -55,11 +53,12 @@ interface SettingsData {
   /** 有序启用引擎；第一个 = 主引擎（弹窗 tab 顺序同此） */
   engines: string[];
   result_display: "tabs" | "stacked";
+  remember_last_engine: boolean;
+  stacked_request: "parallel" | "on_demand";
   language_routing: LanguageRoutingSettings;
   theme: Theme;
   color_scheme: ColorScheme;
   show_source: boolean;
-  llm: Llm;
   proxy: Proxy;
   dictionary: DictionarySettings;
   gpu_acceleration: boolean;
@@ -77,7 +76,8 @@ interface MacCaptureStatus {
   accessibility: boolean;
 }
 
-type Tab = "general" | "translate" | "network" | "llm";
+type Tab = "general" | "capture" | "translate" | "network" | "about";
+type ProjectPage = "repository" | "releases";
 
 /** 引擎元数据（标签+说明）。顺序即追加时的展示顺序。 */
 const ALL_ENGINE_IDS = [
@@ -87,7 +87,6 @@ const ALL_ENGINE_IDS = [
   "iciba",
   "google",
   "mymemory",
-  "llm",
 ];
 
 function engineMeta(id: string): { label: string; desc: string } {
@@ -98,7 +97,6 @@ function engineMeta(id: string): { label: string; desc: string } {
     iciba: { label: tr("金山", "Kingsoft"), desc: tr("中短文本，国内访问较快", "Short and medium text; fast access in China") },
     google: { label: "Google", desc: tr("多语言翻译，部分网络需代理", "Multilingual translation; some networks require a proxy") },
     mymemory: { label: "MyMemory", desc: tr("社区翻译记忆库", "Community translation memory") },
-    llm: { label: "AI", desc: tr("自配大模型，流式输出（见 AI 模型页）", "Bring your own model with streaming output") },
   }[id] ?? { label: id, desc: "" };
 }
 
@@ -129,7 +127,12 @@ function pageMeta(tab: Tab): { eyebrow: string; title: string; desc: string } {
     general: {
       eyebrow: "GENERAL",
       title: tr("通用", "General"),
-      desc: tr("管理划词方式、快捷键与系统行为", "Manage capture, shortcuts, and system behavior"),
+      desc: tr("管理界面外观与系统行为", "Manage appearance and system behavior"),
+    },
+    capture: {
+      eyebrow: "CAPTURE",
+      title: tr("取词", "Capture"),
+      desc: tr("设置如何读取选区与触发翻译", "Choose how TYL reads selections and starts translating"),
     },
     translate: {
       eyebrow: "TRANSLATION",
@@ -141,10 +144,10 @@ function pageMeta(tab: Tab): { eyebrow: string; title: string; desc: string } {
       title: tr("网络", "Network"),
       desc: tr("配置翻译服务使用的连接与代理方式", "Configure connectivity and proxy settings"),
     },
-    llm: {
-      eyebrow: "AI MODEL",
-      title: tr("AI 模型", "AI Model"),
-      desc: tr("接入兼容 OpenAI 协议的大语言模型", "Connect an OpenAI-compatible language model"),
+    about: {
+      eyebrow: "ABOUT",
+      title: tr("关于", "About"),
+      desc: tr("查看 TYL 的版本与开源项目", "Version and open-source project information"),
     },
   }[tab];
 }
@@ -157,33 +160,36 @@ export function Settings() {
   const [recording, setRecording] = createSignal(false);
   const [autostart, setAutostart] = createSignal(false);
   const [tab, setTab] = createSignal<Tab>("general");
-  const [saved, setSaved] = createSignal("");
+  const [saved, setSaved] = createSignal<SettingsData>();
   const [saving, setSaving] = createSignal(false);
+  const [models, setModels] = createSignal<AiModel[]>([]);
+  const [modelEditor, setModelEditor] = createSignal<{ model: AiModel; existing: boolean }>();
+  const [modelToDelete, setModelToDelete] = createSignal<AiModel>();
+  const [modelNotice, setModelNotice] = createSignal("");
   const [gpuStatus, setGpuStatus] = createSignal<GpuStatus | null>(null);
   const [macCaptureStatus, setMacCaptureStatus] = createSignal<MacCaptureStatus>();
   const [savedGpu, setSavedGpu] = createSignal(false);
-  const [testingLlm, setTestingLlm] = createSignal(false);
-  const [showApiKey, setShowApiKey] = createSignal(false);
-  createEffect(() => {
-    if (tab() !== "llm") setShowApiKey(false);
-  });
-  const [llmTest, setLlmTest] = createSignal<{ text: string; error: boolean } | null>(null);
   const restartRequired = () => gpuStatus() !== null && savedGpu() !== gpuStatus()!.requested;
+  const [engineLayout, setEngineLayout] = createSignal<string[]>();
+  const displayedEngines = () => engineLayout() ?? s()?.engines ?? [];
+  let engineLayoutTimer = 0;
   let statusTimer = 0;
   let restoreScrollFrame = 0;
   let contentScroll: HTMLDivElement | undefined;
+  let addModelButton: HTMLButtonElement | undefined;
   let removeContextMenu = () => {};
   let removeWindowDrag = () => {};
   let dragOrigin: { x: number; y: number } | undefined;
   const scrollOffsets: Record<Tab, number> = {
     general: 0,
+    capture: 0,
     translate: 0,
     network: 0,
-    llm: 0,
+    about: 0,
   };
   let unlistenMode: Promise<UnlistenFn> | undefined;
   let removeRecording: (() => void) | undefined;
-  const dirty = () => Boolean(s()) && JSON.stringify(s()) !== saved();
+  const dirty = () => Boolean(s()) && JSON.stringify(s()) !== JSON.stringify(saved());
   const refreshMacCaptureStatus = async () => {
     if (!isMac) return;
     try {
@@ -211,6 +217,7 @@ export function Settings() {
   });
   onCleanup(() => {
     window.clearTimeout(statusTimer);
+    window.clearTimeout(engineLayoutTimer);
     window.cancelAnimationFrame(restoreScrollFrame);
     removeContextMenu();
     removeWindowDrag();
@@ -225,7 +232,7 @@ export function Settings() {
       if (!s()) return;
       cancelRecord();
       patch({ trigger_mode: payload });
-      setSaved(prev => JSON.stringify({ ...JSON.parse(prev), trigger_mode: payload }));
+      setSaved(prev => prev && { ...prev, trigger_mode: payload });
       void refreshMacCaptureStatus();
     });
     removeContextMenu = installContextMenuGuard();
@@ -258,10 +265,11 @@ export function Settings() {
       window.removeEventListener("pointercancel", cancelDrag);
     };
     try {
-      const initial = await invoke<SettingsData>("get_settings");
+      const { llm_models, ...initial } = await invoke<SettingsData & { llm_models: AiModel[] }>("get_settings");
       applyLanguage(initial.language ?? "system");
+      setModels(llm_models ?? []);
       setS(initial);
-      setSaved(JSON.stringify(initial));
+      setSaved(initial);
       setSavedGpu(initial.gpu_acceleration ?? false);
       if (!isMac) setGpuStatus(await invoke<GpuStatus>("get_gpu_status"));
       setAutostart(await invoke<boolean>("get_autostart"));
@@ -296,7 +304,6 @@ export function Settings() {
   };
 
   const patch = (p: Partial<SettingsData>) => {
-    if (p.llm || p.language) setLlmTest(null);
     window.clearTimeout(statusTimer);
     setStatus("");
     setStatusError(false);
@@ -324,20 +331,61 @@ export function Settings() {
     patch({ language_routing: next });
   };
 
-  const testLlm = async () => {
-    if (!s() || testingLlm()) return;
-    const config = { ...s()!.llm };
-    setTestingLlm(true);
-    setLlmTest(null);
-    try {
-      const elapsedMs = await invoke<number>("test_llm", { config });
-      const text = `${tr("连接成功，已收到译文", "Connected and received a translation")} (${(elapsedMs / 1000).toFixed(1)} ${tr("秒", "s")})`;
-      if (JSON.stringify(config) === JSON.stringify(s()!.llm)) setLlmTest({ text, error: false });
-    } catch (error) {
-      if (JSON.stringify(config) === JSON.stringify(s()!.llm)) {
-        setLlmTest({ text: localizedError(error, "Could not connect to the AI provider"), error: true });
-      }
-    } finally { setTestingLlm(false); }
+  const engineDetails = (id: string) => {
+    const profile = models().find((item) => item.id === id);
+    return profile
+      ? { label: modelLabel(profile), desc: profile.model.trim() || tr("未配置模型 ID", "No model ID configured") }
+      : engineMeta(id);
+  };
+
+  const openModel = (model?: AiModel) => {
+    if (saving()) return;
+    finishEngineMotion();
+    setModelNotice("");
+    setModelEditor({ model: model ?? newModel(), existing: Boolean(model) });
+  };
+
+  const updateModel = async (edit: AiModelEdit) => {
+    const id = edit.action === "save" ? edit.model.id : edit.id;
+    const wasConfigured = models().some((model) => model.id === id);
+    const update = await invoke<AiModelUpdate>("update_ai_model", { edit });
+    const enabledOnAdd = !wasConfigured && edit.action === "save" && update.engines.includes(id);
+    batch(() => {
+      setModels(update.models);
+      setSaved((prev) => prev && { ...prev, engines: update.engines });
+      // Apply just this engine's membership change to the draft. Unrelated
+      // switches, order changes and result layout still need the global save.
+      setS((prev) => {
+        if (!prev) return prev;
+        if (edit.action === "remove") return { ...prev, engines: prev.engines.filter((engine) => engine !== id) };
+        if (enabledOnAdd && !prev.engines.includes(id)) return { ...prev, engines: [...prev.engines, id] };
+        return prev;
+      });
+    });
+    setModelNotice(edit.action === "remove"
+      ? tr("引擎已删除", "Engine deleted")
+      : enabledOnAdd ? tr("引擎已添加并启用", "Engine added and enabled") : tr("引擎已保存", "Engine saved"));
+  };
+
+  const AiModelActions = (props: { model: AiModel }) => {
+    const lastEngine = () => [s()?.engines, saved()?.engines].some((engines) =>
+      engines?.length === 1 && engines[0] === props.model.id,
+    );
+    return (
+      <div class="engine-tools" role="group" aria-label={tr("AI 引擎操作", "AI engine actions")}>
+        <button type="button" class="icon-btn"
+          aria-label={`${tr("编辑引擎", "Edit engine")}: ${modelLabel(props.model)}`}
+          title={tr("编辑引擎", "Edit engine")} disabled={saving()} onClick={() => openModel(props.model)}>
+          <Icon name="edit" size={15} />
+        </button>
+        <button type="button" class="icon-btn delete-model"
+          aria-label={`${tr("删除引擎", "Delete engine")}: ${modelLabel(props.model)}`}
+          title={lastEngine() ? tr("至少保留一个翻译引擎", "Keep at least one translation engine") : tr("删除引擎", "Delete engine")}
+          disabled={saving() || lastEngine()} onClick={() => { finishEngineMotion(); setModelNotice(""); setModelToDelete(props.model); }}>
+          <Icon name="trash" size={15} />
+        </button>
+      </div>
+    );
   };
 
   /** 引擎上移/下移（dir = -1/+1） */
@@ -349,14 +397,32 @@ export function Settings() {
     patch({ engines: list });
   };
 
-  /** 引擎开关（至少保留一个） */
-  const toggleEngine = (id: string, on: boolean) => {
-    const cur = s()!;
-    if (on) {
-      patch({ engines: [...cur.engines, id] });
-    } else if (cur.engines.length > 1) {
-      patch({ engines: cur.engines.filter((e) => e !== id) });
+  function finishEngineMotion() {
+    window.clearTimeout(engineLayoutTimer);
+    if (!engineLayout()) return;
+    const focused = document.activeElement;
+    const id = focused instanceof HTMLElement ? focused.dataset.engineControl : undefined;
+    setEngineLayout(undefined);
+    if (id && focused && !focused.isConnected) {
+      document.querySelector<HTMLElement>(`[data-engine-control="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
     }
+  }
+
+  /** 意图立即写入草稿；只延后列表换位，避免滑块在过渡中被移除。 */
+  const toggleEngine = (id: string, on: boolean, animate = false) => {
+    const cur = s()!;
+    if (on === cur.engines.includes(id) || (!on && cur.engines.length <= 1)) return;
+    const engines = on ? [...cur.engines, id] : cur.engines.filter((e) => e !== id);
+    if (!animate) {
+      patch({ engines });
+      return;
+    }
+    window.clearTimeout(engineLayoutTimer);
+    batch(() => {
+      setEngineLayout((layout) => layout ?? cur.engines);
+      patch({ engines });
+    });
+    engineLayoutTimer = window.setTimeout(finishEngineMotion, SWITCH_SLIDE_MS + 24);
   };
 
   const save = async () => {
@@ -373,7 +439,7 @@ export function Settings() {
         return;
       }
       if (!/^(https?|socks5):\/\//i.test(proxy)) {
-        showError(tr("代理地址需以 http://、https:// 或 socks5:// 开头", "The proxy address must start with http://, https://, or socks5://"));
+        showError(tr("代理地址格式不正确，请检查协议和地址", "The proxy URL is invalid. Check the scheme and address."));
         return;
       }
     }
@@ -382,7 +448,7 @@ export function Settings() {
       setStatus("");
       setStatusError(false);
       await invoke("save_settings", { settings: cur });
-      setSaved(JSON.stringify(cur));
+      setSaved(cur);
       setSavedGpu(cur.gpu_acceleration);
       flashStatus(restartRequired()
         ? tr("已保存，重启后切换渲染模式", "Saved. Restart TYL to change rendering mode")
@@ -442,6 +508,7 @@ export function Settings() {
     const current = tab();
     if (next === current) return;
     if (contentScroll) scrollOffsets[current] = contentScroll.scrollTop;
+    finishEngineMotion();
     setTab(next);
     window.cancelAnimationFrame(restoreScrollFrame);
     restoreScrollFrame = window.requestAnimationFrame(() => {
@@ -451,10 +518,17 @@ export function Settings() {
 
   const tabs = (): { id: Tab; label: string; icon: IconName }[] => [
     { id: "general", label: tr("通用", "General"), icon: "settings" },
+    { id: "capture", label: tr("取词", "Capture"), icon: "keyboard" },
     { id: "translate", label: tr("翻译", "Translation"), icon: "translate" },
     { id: "network", label: tr("网络", "Network"), icon: "network" },
-    { id: "llm", label: tr("AI 模型", "AI Model"), icon: "ai" },
+    { id: "about", label: tr("关于", "About"), icon: "info" },
   ];
+
+  const openProjectPage = (page: ProjectPage) => {
+    void invoke("open_project_page", { page }).catch((error) =>
+      showError(localizedError(error, "Could not open the project page")),
+    );
+  };
 
   return (
     <>
@@ -491,6 +565,7 @@ export function Settings() {
                 <For each={tabs()}>
                   {(t) => (
                     <button
+                      type="button"
                       classList={{ active: tab() === t.id }}
                       aria-current={tab() === t.id ? "page" : undefined}
                       onClick={() => {
@@ -521,6 +596,7 @@ export function Settings() {
                   <h1>{pageMeta(tab()).title}</h1>
                   <p>{pageMeta(tab()).desc}</p>
                 </div>
+                <Show when={tab() !== "about" || dirty() || saving()}>
                 <div class="page-actions">
                   <div
                     class="status"
@@ -544,11 +620,12 @@ export function Settings() {
                     {saving() ? tr("正在保存…", "Saving…") : tr("保存更改", "Save changes")}
                   </button>
                 </div>
+                </Show>
               </header>
               <Show when={statusError()}>
                 <div class="settings-message" role="alert">{status()}</div>
               </Show>
-              <Show when={macCaptureStatus()?.accessibility === false}>
+              <Show when={tab() === "capture" && macCaptureStatus()?.accessibility === false}>
                 <div class="settings-message capture-permission" role="status">
                   <span>{tr("请在系统设置中允许 TYL 通过辅助功能读取选中文字。", "Allow TYL to read selected text in System Settings → Accessibility.")}</span>
                   <div class="capture-actions">
@@ -564,7 +641,7 @@ export function Settings() {
                   </div>
                 </div>
               </Show>
-              <Show when={restartRequired()}>
+              <Show when={tab() !== "about" && restartRequired()}>
                 <div class="restart-notice" role="status">
                   <strong>{tr("渲染模式将在重启后生效", "Rendering changes take effect after restart")}</strong>
                   <span>{tr("请从托盘退出 TYL 后重新打开。仅关闭设置窗口不会重启应用。", "Quit TYL from the tray, then open it again. Closing Settings alone does not restart the app.")}</span>
@@ -653,6 +730,9 @@ export function Settings() {
                       </div>
                     </div>
                   </section>
+                </Show>
+
+                <Show when={tab() === "capture"}>
                   <section class="group">
                     <div class="group-title">{tr("翻译触发方式", "Translation trigger")}</div>
                     <div class="seg" role="radiogroup" aria-label={tr("翻译触发方式", "Translation trigger")}>
@@ -698,20 +778,16 @@ export function Settings() {
                   </section>
 
                   <section class="group">
-                    <div class="group-title">{tr("取词", "Text capture")}</div>
+                    <div class="group-title">{tr("选区", "Selection")}</div>
                     <div class="row">
                       <div class="row-text">
                         <div class="label">{tr("显示选中原文", "Show selected text")}</div>
                         <div class="hint">{tr("默认关闭，为译文保留更多阅读空间", "Off by default to leave more room for translations")}</div>
                       </div>
-                      <input
-                        type="checkbox"
-                        class="switch"
+                      <Switch
                         checked={cur().show_source}
-                        aria-label={tr("显示选中原文", "Show selected text")}
-                        onChange={(e) =>
-                          patch({ show_source: e.currentTarget.checked })
-                        }
+                        label={tr("显示选中原文", "Show selected text")}
+                        onChange={(checked) => patch({ show_source: checked })}
                       />
                     </div>
                     <Show when={!isMac || macCaptureStatus()?.accessibility}>
@@ -723,6 +799,9 @@ export function Settings() {
                     </Show>
                   </section>
 
+                </Show>
+
+                <Show when={tab() === "general"}>
                   <section class="group">
                     <div class="group-title">{tr("系统", "System")}</div>
                     <Show when={isMac}>
@@ -751,13 +830,11 @@ export function Settings() {
                             </div>
                           </Show>
                         </div>
-                        <input
-                          type="checkbox"
-                          class="switch"
+                        <Switch
                           checked={cur().gpu_acceleration ?? false}
-                          aria-label={tr("GPU 硬件加速", "GPU acceleration")}
-                          aria-describedby="gpu-hint gpu-current"
-                          onChange={(e) => patch({ gpu_acceleration: e.currentTarget.checked })}
+                          label={tr("GPU 硬件加速", "GPU acceleration")}
+                          description={gpuStatus() ? "gpu-hint gpu-current" : "gpu-hint"}
+                          onChange={(checked) => patch({ gpu_acceleration: checked })}
                         />
                       </div>
                     </Show>
@@ -768,14 +845,10 @@ export function Settings() {
                           ? tr("登录 macOS 后自动驻留后台", "Run in the background after signing in to macOS")
                           : tr("登录 Windows 后自动驻留后台", "Run in the background after signing in to Windows")}</div>
                       </div>
-                      <input
-                        type="checkbox"
-                        class="switch"
+                      <Switch
                         checked={autostart()}
-                        aria-label={tr("开机自启", "Launch at startup")}
-                        onChange={(e) =>
-                          void toggleAutostart(e.currentTarget.checked)
-                        }
+                        label={tr("开机自启", "Launch at startup")}
+                        onChange={(checked) => void toggleAutostart(checked)}
                       />
                     </div>
                     <div class="row">
@@ -871,8 +944,8 @@ export function Settings() {
                           <b />
                         </span>
                         <span class="mode-copy">
-                          <strong>{tr("标签切换", "Tabs")}</strong>
-                          <small>{tr("首个引擎立即翻译，其余按需请求", "Translate with the first engine; load others on demand")}</small>
+                          <strong>{tr("横向标签", "Horizontal tabs")}</strong>
+                          <small>{tr("每次显示一个译文，通过标签切换", "Switch between engines, one result at a time")}</small>
                         </span>
                         <span class="mode-check" aria-hidden="true">✓</span>
                       </button>
@@ -894,26 +967,72 @@ export function Settings() {
                           <i />
                         </span>
                         <span class="mode-copy">
-                          <strong>{tr("全部展开", "Show all")}</strong>
-                          <small>{tr("并行请求全部引擎，纵向对照结果", "Run every engine in parallel and compare vertically")}</small>
+                          <strong>{tr("纵向列表", "Vertical list")}</strong>
+                          <small>{tr("引擎从上到下排列，结果可折叠", "Stack engines with collapsible results")}</small>
                         </span>
                         <span class="mode-check" aria-hidden="true">✓</span>
                       </button>
                     </div>
+                    <div class="display-policy">
+                      <Show when={cur().result_display === "tabs"} fallback={
+                        <div class="row display-policy-row">
+                          <div class="row-text">
+                            <div class="label" id="stack-request-label">{tr("请求方式", "Request strategy")}</div>
+                            <div class="hint" id="stack-request-hint">
+                              {cur().stacked_request === "on_demand"
+                                ? tr("先请求首选引擎；展开其他引擎时再请求，已加载的译文会保留。", "Start with the first engine. Open others to translate; previously loaded results are kept.")
+                                : tr("打开弹窗时并行请求并展开所有引擎，方便对照译文。", "Request and expand every engine at once to compare translations.")}
+                            </div>
+                          </div>
+                          <div class="seg stack-request-options" role="group" aria-labelledby="stack-request-label" aria-describedby="stack-request-hint">
+                            <button type="button" classList={{ active: cur().stacked_request !== "on_demand" }}
+                              aria-pressed={cur().stacked_request !== "on_demand"} onClick={() => patch({ stacked_request: "parallel" })}>
+                              {tr("并行请求", "In parallel")}
+                            </button>
+                            <button type="button" classList={{ active: cur().stacked_request === "on_demand" }}
+                              aria-pressed={cur().stacked_request === "on_demand"} onClick={() => patch({ stacked_request: "on_demand" })}>
+                              {tr("按需请求", "On demand")}
+                            </button>
+                          </div>
+                        </div>
+                      }>
+                        <div class="row">
+                          <div class="row-text">
+                            <div class="label">{tr("记住上次引擎", "Remember last engine")}</div>
+                            <div class="hint" id="remember-engine-hint">
+                              {tr("本次运行中，下次打开先显示上次查看的引擎；单词查询仍优先显示词典。", "Until you quit TYL, open at the last viewed engine. Word lookup still opens the dictionary first.")}
+                            </div>
+                          </div>
+                          <Switch checked={cur().remember_last_engine} label={tr("记住上次引擎", "Remember last engine")}
+                            description="remember-engine-hint" onChange={(checked) => patch({ remember_last_engine: checked })} />
+                        </div>
+                      </Show>
+                    </div>
                   </section>
 
-                  <section class="group">
-                    <div class="group-title">{tr("翻译引擎", "Translation engines")}</div>
-                    <p class="hint">
-                      {cur().result_display === "tabs"
-                        ? tr("排在第一位的引擎划词后立即翻译，其余引擎切换时按需请求。", "The first engine starts immediately; other engines load when selected.")
-                        : tr("划词后并行请求所有已启用引擎，并按以下顺序展示结果。", "All enabled engines run in parallel and appear in this order.")}
-                      {tr(" 使用箭头调整顺序。", " Use the arrows to change the order.")}
-                    </p>
+                  <section class="group engine-group" aria-labelledby="translation-engines-title">
+                    <header class="engine-heading">
+                      <div class="engine-heading-copy">
+                        <h2 id="translation-engines-title">{tr("翻译引擎", "Translation engines")}</h2>
+                        <p class="hint">
+                          {cur().result_display === "tabs"
+                            ? cur().remember_last_engine
+                              ? tr("先用上次查看的引擎，不可用时从首选引擎开始。", "Start with the last viewed engine, or the first if it is no longer enabled.")
+                              : tr("首选引擎立即翻译，其余按需加载。", "The first engine starts immediately; others load on demand.")
+                            : cur().stacked_request === "on_demand"
+                              ? tr("默认展开首选引擎，其余按需加载。", "The first engine starts expanded; others load on demand.")
+                              : tr("已启用的引擎并行翻译，按列表顺序展示。", "Enabled engines translate in parallel and appear in list order.")}
+                        </p>
+                      </div>
+                      <AddAiEngineButton ref={(element) => { addModelButton = element; }}
+                        label={tr("添加 AI 引擎", "Add AI engine")}
+                        disabled={saving()} onClick={() => openModel()} />
+                    </header>
+                    <Show when={modelNotice()}><p class="model-notice" role="status"><Icon name="check" size={14} />{modelNotice()}</p></Show>
 
                     {/* 已启用（有序） */}
                     <div class="engine-list">
-                      <For each={cur().engines}>
+                      <For each={displayedEngines()}>
                         {(id, i) => (
                           <div class="engine-item">
                             <span class="engine-order">
@@ -921,43 +1040,50 @@ export function Settings() {
                             </span>
                             <div class="row-text">
                               <div class="label engine-label">
-                                {engineMeta(id).label}
+                                <span>{engineDetails(id).label}</span>
+                                <Show when={models().some((model) => model.id === id)}><span class="engine-ai-tag">AI</span></Show>
                                 <Show when={i() === 0}>
                                   <span class="preferred-badge">
-                                    {cur().result_display === "tabs"
-                                      ? tr("首选引擎", "Primary")
-                                      : tr("优先展示", "Shown first")}
+                                    {cur().result_display === "stacked" && cur().stacked_request !== "on_demand"
+                                      ? tr("优先展示", "Shown first")
+                                      : tr("首选引擎", "Primary")}
                                   </span>
                                 </Show>
                               </div>
                               <div class="hint">
-                                {engineMeta(id).desc}
+                                {engineDetails(id).desc}
                               </div>
                             </div>
                             <div class="engine-ops">
+                              <Show when={models().find((model) => model.id === id)}>{(model) => <AiModelActions model={model()} />}</Show>
+                              <div class="engine-order-tools" role="group" aria-label={tr("引擎排序", "Engine order")}>
                               <button
+                                type="button"
                                 class="icon-btn"
                                 title={tr("上移", "Move up")}
-                                disabled={i() === 0}
+                                disabled={!!engineLayout() || i() === 0}
                                 onClick={() => moveEngine(i(), -1)}
                               >
                                 <Icon name="up" size={15} />
                               </button>
                               <button
+                                type="button"
                                 class="icon-btn"
                                 title={tr("下移", "Move down")}
-                                disabled={i() === cur().engines.length - 1}
+                                disabled={!!engineLayout() || i() === displayedEngines().length - 1}
                                 onClick={() => moveEngine(i(), 1)}
                               >
                                 <Icon name="down" size={15} />
                               </button>
-                              <input
-                                type="checkbox"
-                                class="switch"
-                                checked={true}
-                                disabled={cur().engines.length <= 1}
-                                title={tr("关闭（至少保留一个引擎）", "Disable (keep at least one engine)")}
-                                onChange={() => toggleEngine(id, false)}
+                              </div>
+                              <Switch
+                                engineId={id}
+                                checked={cur().engines.includes(id)}
+                                disabled={cur().engines.includes(id) && cur().engines.length <= 1}
+                                label={`${tr("启用", "Enable")}: ${engineDetails(id).label}`}
+                                title={cur().engines.length <= 1 && cur().engines.includes(id)
+                                  ? tr("至少保留一个翻译引擎", "Keep at least one translation engine") : undefined}
+                                onChange={(checked) => toggleEngine(id, checked, true)}
                               />
                             </div>
                           </div>
@@ -969,19 +1095,46 @@ export function Settings() {
                     <div class="engine-add">
                       <For
                         each={ALL_ENGINE_IDS.filter(
-                          (id) => !cur().engines.includes(id),
+                          (id) => !displayedEngines().includes(id),
                         )}
                       >
                         {(id) => (
                           <button
                             class="chip"
+                            data-engine-control={id}
                             onClick={() => toggleEngine(id, true)}
                           >
-                            + {engineMeta(id).label}
+                            + {engineDetails(id).label}
                           </button>
                         )}
                       </For>
                     </div>
+                    <Show when={models().some((model) => !displayedEngines().includes(model.id))}>
+                      <div class="disabled-model-label">{tr("未启用的 AI 引擎", "Disabled AI engines")}</div>
+                      <div class="engine-list disabled-models">
+                        <For each={models().filter((model) => !displayedEngines().includes(model.id))}>
+                          {(model) => (
+                            <div class="engine-item">
+                              <span class="engine-order ai-mark"><Icon name="ai" size={14} /></span>
+                              <div class="row-text">
+                                <div class="label">{modelLabel(model)}</div>
+                                <div class="hint">{modelReady(model) ? engineDetails(model.id).desc : tr("连接信息未填完整", "Connection fields are incomplete")}</div>
+                              </div>
+                              <div class="engine-ops">
+                                <AiModelActions model={model} />
+                                <Switch engineId={model.id} checked={cur().engines.includes(model.id)}
+                                  disabled={!modelReady(model) || (cur().engines.includes(model.id) && cur().engines.length <= 1)}
+                                  label={`${tr("启用", "Enable")}: ${modelLabel(model)}`}
+                                  onChange={(checked) => toggleEngine(model.id, checked, true)} />
+                              </div>
+                            </div>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                    <Show when={cur().result_display === "stacked" && cur().stacked_request !== "on_demand" && cur().engines.some((id) => models().some((model) => model.id === id))}>
+                      <p class="hint engine-cost-note">{tr("并行请求会向每个已启用的 AI 引擎发送原文，可能分别计费。", "Parallel requests send the source text to each enabled AI engine, which may be billed separately.")}</p>
+                    </Show>
                   </section>
 
                   <section class="group dictionary-group">
@@ -991,12 +1144,10 @@ export function Settings() {
                         <div class="label">{tr("单词词典卡片", "Word dictionary card")}</div>
                         <div class="hint">{tr("选中英文单词时显示音标、词性与释义", "Show pronunciation, part of speech, and definitions for English words")}</div>
                       </div>
-                      <input
-                        type="checkbox"
-                        class="switch"
-                        aria-label={tr("单词词典卡片", "Word dictionary card")}
+                      <Switch
+                        label={tr("单词词典卡片", "Word dictionary card")}
                         checked={cur().dictionary.enabled}
-                        onChange={(e) => patchDictionary({ enabled: e.currentTarget.checked })}
+                        onChange={(checked) => patchDictionary({ enabled: checked })}
                       />
                     </div>
                     <div class="row dictionary-provider-row" classList={{ disabled: !cur().dictionary.enabled }}>
@@ -1030,14 +1181,16 @@ export function Settings() {
                 <Show when={tab() === "network"}>
                   <section class="group">
                     <div class="group-title">{tr("网络代理", "Network proxy")}</div>
-                    <div class="seg">
+                    <div class="seg" role="group" aria-label={tr("代理模式", "Proxy mode")}>
                       {[
                         ["off", tr("直连", "Direct")],
-                        ["system", tr("跟随系统", "System")],
+                        ["system", tr("自动", "Automatic")],
                         ["manual", tr("手动", "Manual")],
                       ].map(([v, label]) => (
                         <button
+                          type="button"
                           classList={{ active: cur().proxy.mode === v }}
+                          aria-pressed={cur().proxy.mode === v}
                           onClick={() =>
                             patch({ proxy: { ...cur().proxy, mode: v } })
                           }
@@ -1050,7 +1203,7 @@ export function Settings() {
                       <input
                         class="input"
                         type="text"
-                        placeholder={tr("http://127.0.0.1:7890 或 socks5://…", "http://127.0.0.1:7890 or socks5://…")}
+                        placeholder="http://127.0.0.1:7890"
                         value={cur().proxy.url}
                         onInput={(e) =>
                           patch({
@@ -1061,94 +1214,54 @@ export function Settings() {
                           })
                         }
                       />
-                      <p class="hint">{tr("翻译与词典请求全部经此代理。", "All translation and dictionary requests use this proxy.")}</p>
+                      <p class="hint">{tr("为翻译与词典请求指定 HTTP 或 HTTPS 代理。不支持 SOCKS5。", "Set an HTTP or HTTPS proxy for translation and dictionary requests. SOCKS5 is not supported.")}</p>
+                    </Show>
+                    <Show when={cur().proxy.mode === "off"}>
+                      <p class="hint">{tr("TYL 的网络请求不使用代理。", "TYL sends requests without a proxy.")}</p>
                     </Show>
                     <Show when={cur().proxy.mode === "system"}>
                       <p class="hint">
-                        {isMac
-                          ? tr("使用应用环境中的代理变量，例如 HTTPS_PROXY。", "Use proxy environment variables such as HTTPS_PROXY.")
-                          : tr("自动使用 Windows 系统代理（Internet 选项），随系统开关联动。", "Automatically use the Windows system proxy (Internet Options) and follow its current state.")}
+                        {isWindows
+                          ? tr("使用 Windows 当前用户的系统手动代理，未设置则直连。", "Use the current Windows user's system proxy, if manually configured. Otherwise, connect directly.")
+                          : isMac
+                            ? tr("使用 macOS 网络设置中的手动 HTTP/HTTPS 代理；未配置代理的协议直连。", "Use the manual HTTP/HTTPS proxies from macOS Network settings. Connect directly for protocols without a proxy.")
+                            : tr("当前平台未接入系统代理，自动模式下直连。", "System proxy settings are not supported on this platform. Automatic mode connects directly.")}
+                        {(isWindows || isMac) && ` ${tr("不使用 PAC、自动发现或系统排除列表。", "PAC, auto-discovery, and system bypass rules are not used.")}`}
                       </p>
                     </Show>
                   </section>
                 </Show>
 
-                <Show when={tab() === "llm"}>
-                  <section class="group">
-                    <div class="group-title">{tr("AI 模型（OpenAI 兼容）", "AI Model (OpenAI compatible)")}</div>
-                    <label class="field">
-                      <span class="field-label">Base URL</span>
-                      <input
-                        class="input"
-                        type="text"
-                        placeholder="https://api.deepseek.com/v1"
-                        value={cur().llm.base_url}
-                        onInput={(e) =>
-                          patch({
-                            llm: {
-                              ...cur().llm,
-                              base_url: e.currentTarget.value,
-                            },
-                          })
-                        }
-                      />
-                    </label>
-                    <p class="hint">
-                      {tr("支持供应商提供的 Base URL 或完整 /chat/completions 地址。", "Supports a provider Base URL or a complete /chat/completions endpoint.")}
-                    </p>
-                    <div class="field">
-                      <label class="field-label" for="llm-api-key">API Key</label>
-                      <div class="secret-input">
-                      <input
-                        id="llm-api-key"
-                        class="input"
-                        type={showApiKey() ? "text" : "password"}
-                        autocomplete="off"
-                        spellcheck={false}
-                        placeholder="sk-••••••••"
-                        value={cur().llm.api_key}
-                        onInput={(e) =>
-                          patch({
-                            llm: {
-                              ...cur().llm,
-                              api_key: e.currentTarget.value,
-                            },
-                          })
-                        }
-                      />
-                        <button type="button" class="secret-toggle"
-                          aria-label={showApiKey() ? tr("隐藏 API Key", "Hide API Key") : tr("显示 API Key", "Show API Key")}
-                          title={showApiKey() ? tr("隐藏 API Key", "Hide API Key") : tr("显示 API Key", "Show API Key")}
-                          aria-pressed={showApiKey()}
-                          onClick={() => setShowApiKey(!showApiKey())}>
-                          <Icon name={showApiKey() ? "eyeOff" : "eye"} size={18} />
-                        </button>
+                <Show when={tab() === "about"}>
+                  <section class="group about-identity" aria-labelledby="about-title">
+                    <div class="about-brand">
+                      <Logo class="about-logo" />
+                      <div>
+                        <h2 id="about-title">TYL</h2>
+                        <p>To Your Language</p>
                       </div>
                     </div>
-                    <label class="field">
-                      <span class="field-label">{tr("模型", "Model")}</span>
-                      <input
-                        class="input"
-                        type="text"
-                        placeholder="deepseek-chat / gpt-4o-mini"
-                        value={cur().llm.model}
-                        onInput={(e) =>
-                          patch({
-                            llm: { ...cur().llm, model: e.currentTarget.value },
-                          })
-                        }
-                      />
-                    </label>
-                    <p class="hint">
-                      {tr("请在翻译页启用 AI 引擎；标签模式下，首选 AI 失败后会尝试其他启用的引擎。", "Enable the AI engine on the Translation page. In tab mode, TYL tries another enabled engine if the primary AI engine fails.")}
-                    </p>
-                    <div class="connection-test">
-                      <button class="test-connection" disabled={testingLlm() || !cur().llm.api_key.trim() || !cur().llm.model.trim()} onClick={() => void testLlm()}>
-                        {testingLlm() ? tr("正在测试…", "Testing…") : tr("测试连接", "Test connection")}
-                      </button>
-                      <span class="hint">{tr("使用当前填写的配置发送固定短句，不保存设置；会消耗少量 API 额度。", "Sends a fixed short sentence using the current fields without saving. This uses a small amount of API credit.")}</span>
+                    <Show when={appVersion()}>
+                      {(version) => (
+                        <dl class="about-version">
+                          <dt>{tr("版本", "Version")}</dt>
+                          <dd><strong>{version()}</strong></dd>
+                        </dl>
+                      )}
+                    </Show>
+                  </section>
+                  <section class="about-resources" aria-labelledby="about-resources-title">
+                    <h2 id="about-resources-title">{tr("项目资源", "Project resources")}</h2>
+                    <div class="group about-links">
+                      <AboutLink icon="link" label={tr("项目地址", "Project repository")}
+                        detail="GitHub · T-winkle/TYL" onClick={() => openProjectPage("repository")} />
+                      <AboutLink icon="history" label={tr("发行记录", "Release notes")}
+                        detail={tr("查看更新说明和下载版本", "See what's new and download releases")}
+                        onClick={() => openProjectPage("releases")} />
+                      <AboutLink icon="star" label="GitHub Star"
+                        detail={tr("喜欢 TYL？欢迎在仓库右上角点 Star", "Like TYL? Click Star at the top right of the repository page")}
+                        onClick={() => openProjectPage("repository")} />
                     </div>
-                    <Show when={llmTest()}><p class="connection-result" classList={{ error: llmTest()!.error }} role="status">{llmTest()!.text}</p></Show>
                   </section>
                 </Show>
               </div>
@@ -1157,7 +1270,29 @@ export function Settings() {
           </div>
         )}
       </Show>
+      <Show when={modelEditor()} keyed>
+        {(editor) => (
+          <AiModelDialog initial={editor.model} existing={editor.existing}
+            onUpdate={updateModel} onClose={() => setModelEditor(undefined)} />
+        )}
+      </Show>
+      <Show when={modelToDelete()} keyed>
+        {(model) => <DeleteAiModelDialog model={model} onUpdate={updateModel} onClose={() => {
+          setModelToDelete(undefined);
+          if (!models().some((item) => item.id === model.id)) addModelButton?.focus({ preventScroll: true });
+        }} />}
+      </Show>
     </>
+  );
+}
+
+function AboutLink(props: { icon: IconName; label: string; detail: string; onClick: () => void }) {
+  return (
+    <button type="button" class="about-link" onClick={props.onClick}>
+      <span class="about-link-mark"><Icon name={props.icon} size={17} /></span>
+      <span class="about-link-copy"><strong>{props.label}</strong><small>{props.detail}</small></span>
+      <span class="about-link-launch"><Icon name="external" size={14} /></span>
+    </button>
   );
 }
 

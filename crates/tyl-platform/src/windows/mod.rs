@@ -10,6 +10,7 @@ pub mod uia_selection;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tyl_core::locator::Point;
 use tyl_core::{capture::CaptureOutcome, CaptureAnchor, CaptureError, CapturedText, TextCapture};
 
 pub use anchor::{capture_anchor, enable_dpi_awareness};
@@ -86,10 +87,16 @@ impl WinCapture {
         &self,
         anchor: &CaptureAnchor,
         deadline: Duration,
+        press: Point,
         release_overlay: Option<usize>,
         current: impl Fn() -> bool,
     ) -> CaptureOutcome {
-        self.capture_with_guard(anchor, deadline, Some(&current), release_overlay)
+        let gesture = anchor.cursor.map(|release| uia_capture::MouseGesture {
+            press,
+            release,
+            release_overlay,
+        });
+        self.capture_with_guard(anchor, deadline, Some(&current), gesture)
     }
 
     fn capture_with_guard(
@@ -97,7 +104,7 @@ impl WinCapture {
         anchor: &CaptureAnchor,
         deadline: Duration,
         mouse: Option<&dyn Fn() -> bool>,
-        release_overlay: Option<usize>,
+        gesture: Option<uia_capture::MouseGesture>,
     ) -> CaptureOutcome {
         let plan = (self.plan_for)(anchor.target_exe.as_deref());
         let uia_budget = deadline.min(Duration::from_millis(300));
@@ -105,10 +112,7 @@ impl WinCapture {
         match plan {
             ChannelPlan::ClipboardOnly => {}
             ChannelPlan::UiaOnly | ChannelPlan::UiaThenClipboard => {
-                match self
-                    .uia
-                    .capture_at(mouse.and(anchor.cursor), release_overlay, uia_budget)
-                {
+                match self.uia.capture_at(gesture, uia_budget) {
                     Ok(t) => return CaptureOutcome::Primary(t),
                     Err(e @ CaptureError::FallbackDisabled(_)) if mouse.is_some() => {
                         return CaptureOutcome::Failed(e)

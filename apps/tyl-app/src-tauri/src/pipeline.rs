@@ -3,7 +3,7 @@
 //! 时序关键点：弹窗显示不等翻译（翻译流式补上）；取词在工作线程执行，
 //! UI 线程只做窗口操作和事件推送。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -14,6 +14,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tyl_core::capture::CaptureOutcome;
 use tyl_core::locator::{place_popup, Point, Rect, Size};
 
+use crate::settings::{Settings, StackedRequest, RESULT_DISPLAY_TABS};
 use crate::translate;
 use crate::window_ctl;
 
@@ -64,8 +65,12 @@ pub struct CapturedEvent {
     pub target_exe: Option<String>,
     /// 本次参与翻译的引擎列表（主引擎在前）。
     pub engines: Vec<String>,
-    /// "tabs"（按需切换）| "stacked"（全部展开）。
+    pub engine_names: BTreeMap<String, String>,
+    /// Keep the configured ordering independent of the first engine shown.
     pub result_display: String,
+    pub initial_engine: Option<String>,
+    pub remember_last_engine: bool,
+    pub stacked_request: StackedRequest,
     pub source_language: String,
     pub detected_source_language: String,
     pub target_language: String,
@@ -98,7 +103,7 @@ pub struct TranslateEvent {
     /// "start" | "chunk" | "done" | "error" | "dict"
     pub phase: &'static str,
     pub text: String,
-    /// 使用的服务（"bing" / "youdao" / "llm" / "dict"…）。
+    /// Built-in engine, AI profile ID (`llm:…`), or `dict`.
     pub service: String,
     pub translation_revision: u64,
 }
@@ -112,6 +117,10 @@ pub struct Pipeline {
     /// 平台取词单飞锁。翻译请求可以并行，但 UIA/剪贴板取词不能重叠。
     capture_in_flight: AtomicBool,
     capture_lock: Mutex<()>,
+    // The captured labels and all eager/lazy requests use the same settings.
+    capture_settings: Mutex<Option<(u64, Arc<Settings>)>>,
+    // Keep only the last visible text engine for this app session.
+    last_engine_tab: Mutex<Option<String>>,
     /// 共享 tokio runtime（翻译请求）。
     rt: tokio::runtime::Handle,
 }
@@ -123,6 +132,8 @@ impl Pipeline {
             generation: Arc::new(AtomicU64::new(0)),
             capture_in_flight: AtomicBool::new(false),
             capture_lock: Mutex::new(()),
+            capture_settings: Mutex::new(None),
+            last_engine_tab: Mutex::new(None),
             rt: crate::runtime::handle(),
         }
     }
@@ -133,6 +144,50 @@ impl Pipeline {
 
     pub fn invalidate(&self) -> u64 {
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub(crate) fn clear_capture_settings(&self) {
+        *self.capture_settings.lock().unwrap() = None;
+    }
+
+    fn initial_engine(&self, cfg: &Settings) -> Option<String> {
+        let remembered = self.last_engine_tab.lock().unwrap();
+        pick_initial_engine(cfg, remembered.as_deref()).map(str::to_owned)
+    }
+
+    pub(crate) fn remember_engine_tab(&self, request_id: u64, engine: String) {
+        let capture = self.capture_settings.lock().unwrap();
+        if self.revision() == request_id
+            && capture.as_ref().is_some_and(|(id, cfg)| {
+                *id == request_id && cfg.remembers_engine_tab() && cfg.engines.contains(&engine)
+            })
+        {
+            *self.last_engine_tab.lock().unwrap() = Some(engine);
+        }
+    }
+
+    pub(crate) fn engine_request(
+        &self,
+        request_id: u64,
+        translation_revision: u64,
+        source_language: String,
+        target_language: String,
+        engine: &str,
+    ) -> Option<(Arc<Settings>, GenerationGuard)> {
+        let cfg = {
+            let capture = self.capture_settings.lock().unwrap();
+            let (id, cfg) = capture.as_ref()?;
+            (*id == request_id && cfg.engines.iter().any(|id| id == engine))
+                .then(|| Arc::clone(cfg))?
+        };
+        let guard = GenerationGuard {
+            generation: Arc::clone(&self.generation),
+            request_id,
+            translation_revision,
+            source_language,
+            target_language,
+        };
+        (!guard.is_stale()).then_some((cfg, guard))
     }
 
     pub fn on_selection(
@@ -184,9 +239,9 @@ fn spawn_translation(
     gen: u64,
     text: String,
     direction: translate::TranslationDirection,
+    cfg: Arc<Settings>,
+    initial_engine: Option<String>,
 ) {
-    let rt = pipeline.rt.clone();
-    let cfg = crate::settings::current();
     let is_word = cfg.dictionary.enabled
         && direction.target == "zh-CN"
         && translate::dictionary::is_single_word(&text);
@@ -198,7 +253,7 @@ fn spawn_translation(
         target_language: direction.target,
     };
 
-    let app_emit = app.clone();
+    let rt = pipeline.rt.clone();
     std::thread::spawn(move || {
         if guard.is_stale() {
             return;
@@ -206,14 +261,14 @@ fn spawn_translation(
 
         if is_word {
             // 单词只请求词典；前端进入引擎视图或词典失败时按需请求译文。
-            guard.emit(&app_emit, "start", String::new(), "dict");
+            guard.emit(&app, "start", String::new(), "dict");
             match rt.block_on(translate::dictionary::lookup(
                 &text,
                 &cfg.dictionary.provider,
             )) {
                 Ok(entry) => {
                     guard.emit(
-                        &app_emit,
+                        &app,
                         "dict",
                         serde_json::to_string(&entry).unwrap_or_default(),
                         "dict",
@@ -221,18 +276,18 @@ fn spawn_translation(
                 }
                 Err(_) => {
                     crate::logger::warn("[dict] 查询失败，转为按需引擎翻译");
-                    guard.emit(&app_emit, "error", "词典暂不可用".into(), "dict");
+                    guard.emit(&app, "error", "词典暂不可用".into(), "dict");
                 }
             }
         } else {
-            translate_for_mode(&app_emit, &rt, &text, &cfg, &guard);
+            translate_for_mode(&app, &rt, text, cfg, guard, initial_engine.as_deref());
         }
     });
 }
 
 /// 把所有翻译事件绑定到一次划词请求；请求过期后后端也停止继续推送。
 #[derive(Clone)]
-struct GenerationGuard {
+pub(crate) struct GenerationGuard {
     generation: Arc<AtomicU64>,
     request_id: u64,
     translation_revision: u64,
@@ -274,126 +329,69 @@ impl GenerationGuard {
     }
 }
 
-/// 按需翻译架构：
-/// - settings.engines 是有序启用列表（第一个 = 主引擎）
-/// - 取词后只发主引擎请求——最快出首屏
-/// - 前端切换引擎 tab 时 invoke translate_one 懒加载该引擎
-/// - CapturedEvent.engines = 该列表（前端 tab 顺序同此）
-///
-/// 每次翻译带代际号（gen），旧请求结果作废（防串台）。
-fn primary_is_llm(cfg: &crate::settings::Settings) -> bool {
-    cfg.engines.first().map(String::as_str) == Some(translate::google::ENGINE_LLM)
+fn pick_initial_engine<'a>(cfg: &'a Settings, remembered: Option<&str>) -> Option<&'a str> {
+    remembered
+        .filter(|_| cfg.remembers_engine_tab())
+        .and_then(|id| cfg.engines.iter().find(|engine| engine.as_str() == id))
+        .or_else(|| cfg.engines.first())
+        .map(String::as_str)
 }
 
-/// 按用户选择决定只请求主引擎，还是并行请求全部启用引擎。
+/// Tabs and on-demand stacks start one engine. Only tab mode is allowed to
+/// fall back automatically, and fallback never sends another AI model request.
 fn translate_for_mode(
     app: &AppHandle,
     rt: &tokio::runtime::Handle,
-    text: &str,
-    cfg: &crate::settings::Settings,
-    guard: &GenerationGuard,
+    text: String,
+    cfg: Arc<Settings>,
+    guard: GenerationGuard,
+    initial_engine: Option<&str>,
 ) {
-    if cfg.result_display == crate::settings::RESULT_DISPLAY_STACKED {
-        translate_all(app, rt, text, cfg, guard);
-    } else {
-        translate_configured(app, rt, text, cfg, guard);
-    }
-}
-
-/// 全部展开模式：每个启用引擎独立请求、独立完成，慢引擎不会阻塞快引擎。
-fn translate_all(
-    app: &AppHandle,
-    rt: &tokio::runtime::Handle,
-    text: &str,
-    cfg: &crate::settings::Settings,
-    guard: &GenerationGuard,
-) {
-    for engine in cfg.engines.clone() {
-        if guard.is_stale() {
-            return;
+    if cfg.requests_all_engines() {
+        let text: Arc<str> = text.into();
+        for (index, _) in cfg.engines.iter().enumerate() {
+            let app = app.clone();
+            let cfg = Arc::clone(&cfg);
+            let guard = guard.clone();
+            let text = Arc::clone(&text);
+            let rt = rt.clone();
+            std::thread::spawn(move || {
+                rt.block_on(translate_engine(
+                    &app,
+                    &cfg,
+                    &guard,
+                    &cfg.engines[index],
+                    &text,
+                ));
+            });
         }
-        let app = app.clone();
-        let rt = rt.clone();
-        let text = text.to_string();
-        let cfg = cfg.clone();
-        let guard = guard.clone();
-        std::thread::spawn(move || {
-            if engine == translate::google::ENGINE_LLM {
-                if cfg.llm.api_key.trim().is_empty() {
-                    if !claim_engine(guard.request_id, guard.translation_revision, &engine) {
-                        return;
-                    }
-                    guard.emit(&app, "start", String::new(), &engine);
-                    guard.emit(&app, "error", "AI 引擎未配置 API Key".into(), &engine);
-                } else {
-                    translate_llm(&app, &rt, &text, &cfg, &guard, false);
-                }
-                return;
-            }
-
-            if !claim_engine(guard.request_id, guard.translation_revision, &engine) {
-                return;
-            }
-            guard.emit(&app, "start", String::new(), &engine);
-            match rt.block_on(run_engine(
-                &engine,
-                &text,
-                &guard.source_language,
-                &guard.target_language,
-            )) {
-                Ok(translated) if !translated.trim().is_empty() => {
-                    guard.emit(&app, "done", translated, &engine);
-                }
-                Ok(_) => {
-                    guard.emit(&app, "error", "empty".into(), &engine);
-                }
-                Err(e) => {
-                    crate::logger::warn(&format!(
-                        "[translate/all] {engine} 失败（省略服务原始响应）"
-                    ));
-                    guard.emit(&app, "error", e, &engine);
-                }
-            }
-        });
+        return;
     }
-}
 
-/// 执行当前配置的主引擎；LLM 未配置或请求失败时降级到传统引擎链。
-fn translate_configured(
-    app: &AppHandle,
-    rt: &tokio::runtime::Handle,
-    text: &str,
-    cfg: &crate::settings::Settings,
-    guard: &GenerationGuard,
-) {
-    if primary_is_llm(cfg) {
-        if cfg.llm.api_key.trim().is_empty() {
-            if !claim_engine(guard.request_id, guard.translation_revision, "llm") {
-                return;
-            }
-            guard.emit(app, "start", String::new(), "llm");
-            guard.emit(app, "error", "AI 引擎未配置 API Key".into(), "llm");
-            translate_primary(app, rt, text, cfg, guard, Some("llm"));
-        } else {
-            translate_llm(app, rt, text, cfg, guard, true);
+    let Some(primary) = initial_engine else {
+        return;
+    };
+    if rt.block_on(translate_engine(app, &cfg, &guard, primary, &text)) != EngineResult::MayFallback
+        || cfg.result_display != RESULT_DISPLAY_TABS
+    {
+        return;
+    }
+    for engine in fallback_engine_ids(&cfg, primary) {
+        match rt.block_on(translate_engine(app, &cfg, &guard, engine, &text)) {
+            EngineResult::Finished => break,
+            EngineResult::MayFallback | EngineResult::Skipped => {}
         }
-    } else {
-        translate_primary(app, rt, text, cfg, guard, None);
     }
 }
 
-/// 自动降级只走用户已启用的传统翻译引擎，并保持设置顺序。
-fn fallback_engine_ids(cfg: &crate::settings::Settings, skip: Option<&str>) -> Vec<String> {
+fn fallback_engine_ids<'a>(cfg: &'a Settings, skip: &'a str) -> impl Iterator<Item = &'a str> {
     cfg.engines
         .iter()
-        .filter(|engine| engine.as_str() != translate::google::ENGINE_LLM)
-        .filter(|engine| skip != Some(engine.as_str()))
-        .cloned()
-        .collect()
+        .map(String::as_str)
+        .filter(move |id| *id != skip && !crate::settings::is_ai_id(id))
 }
 
-/// 单引擎执行（返回译文）。engine 是 service id（"bing"/"youdao"/…）。
-pub async fn run_engine(
+async fn run_engine(
     engine: &str,
     text: &str,
     source: &str,
@@ -406,106 +404,72 @@ pub async fn run_engine(
         "iciba" => translate::iciba::translate(text, source, target).await,
         "mymemory" => translate::mymemory::translate(text, source, target).await,
         "google" => translate::google::translate(text, source, target).await,
-        _ => Err(format!("unknown engine: {engine}")),
+        _ => Err("unknown engine".into()),
     }
 }
 
-/// 主引擎翻译 + emit（spawn_translation 的整句路径）。
-fn translate_primary(
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EngineResult {
+    Finished,
+    MayFallback,
+    Skipped,
+}
+
+/// Eager, lazy and fallback paths share request ownership and service IDs.
+/// In particular, each AI stream emits only to the profile that produced it.
+pub(crate) async fn translate_engine(
     app: &AppHandle,
-    rt: &tokio::runtime::Handle,
-    text: &str,
-    cfg: &crate::settings::Settings,
+    cfg: &Settings,
     guard: &GenerationGuard,
-    skip: Option<&str>,
-) {
-    for engine in fallback_engine_ids(cfg, skip) {
-        if guard.is_stale() {
-            return;
-        }
-        if !claim_engine(guard.request_id, guard.translation_revision, &engine) {
-            continue;
-        }
-        guard.emit(app, "start", String::new(), &engine);
-        match rt.block_on(run_engine(
-            &engine,
+    engine: &str,
+    text: &str,
+) -> EngineResult {
+    if guard.is_stale() || !claim_engine(guard.request_id, guard.translation_revision, engine) {
+        return EngineResult::Skipped;
+    }
+    let emit = |phase, text| guard.emit(app, phase, text, engine);
+    if !emit("start", String::new()) {
+        return EngineResult::Skipped;
+    }
+
+    let mut streamed = false;
+    let source = &guard.source_language;
+    let target = &guard.target_language;
+    let result = if let Some(profile) = cfg.ai_model(engine) {
+        translate::llm::translate_stream(
+            &translate::llm::LlmConfig::from(&profile.config),
             text,
-            &guard.source_language,
-            &guard.target_language,
-        )) {
-            Ok(t) if !t.trim().is_empty() => {
-                guard.emit(app, "done", t, &engine);
-                return;
-            }
-            Ok(_) => {
-                crate::logger::warn(&format!("[translate] {engine} 失败: empty"));
-                guard.emit(app, "error", "empty".into(), &engine);
-            }
-            Err(e) => {
-                crate::logger::warn(&format!("[translate] {engine} 失败（省略服务原始响应）"));
-                guard.emit(app, "error", e, &engine);
-            }
-        }
-    }
-}
-
-/// LLM 流式翻译；网络/配置错误时降级默认链。
-fn translate_llm(
-    app: &AppHandle,
-    rt: &tokio::runtime::Handle,
-    text: &str,
-    cfg: &crate::settings::Settings,
-    guard: &GenerationGuard,
-    fallback_on_error: bool,
-) {
-    let emit = |phase: &'static str, chunk: String| {
-        guard.emit(app, phase, chunk, "llm");
-    };
-    if !claim_engine(guard.request_id, guard.translation_revision, "llm") {
-        return;
-    }
-    emit("start", String::new());
-
-    let llm_cfg = translate::llm::LlmConfig {
-        base_url: cfg.llm.base_url.clone(),
-        api_key: cfg.llm.api_key.clone(),
-        model: cfg.llm.model.clone(),
-    };
-    let mut streamed_any = false;
-    let mut on_chunk = |c: String| {
-        streamed_any = true;
-        emit("chunk", c);
+            source,
+            target,
+            &mut |chunk| {
+                streamed = true;
+                emit("chunk", chunk);
+            },
+        )
+        .await
+    } else {
+        run_engine(engine, text, source, target).await
     };
 
-    match rt.block_on(translate::llm::translate_stream(
-        &llm_cfg,
-        text,
-        &guard.source_language,
-        &guard.target_language,
-        &mut on_chunk,
-    )) {
-        Ok(full) if !full.trim().is_empty() => {
-            if !streamed_any && !full.is_empty() {
-                emit("chunk", full.clone());
-            }
-            emit("done", full);
+    match result {
+        Ok(text) if !text.trim().is_empty() => {
+            emit("done", text);
+            EngineResult::Finished
         }
-        Ok(_) => {
-            emit("error", "empty".into());
-            if fallback_on_error {
-                translate_primary(app, rt, text, cfg, guard, Some("llm"));
-            }
-        }
-        Err(e) => {
-            crate::logger::warn(&format!("[translate] LLM 请求失败: {e}"));
-            // 已经流了一半再降级会造成拼接错乱——只在零输出时降级。
-            if !streamed_any {
-                emit("error", e);
-                if fallback_on_error {
-                    translate_primary(app, rt, text, cfg, guard, Some("llm"));
+        result => {
+            if let Err(ref error) = result {
+                if crate::settings::is_ai_id(engine) {
+                    // The AI transport returns sanitized errors, not server bodies or URLs.
+                    crate::logger::warn(&format!("[translate/ai] {engine} {error}"));
+                } else {
+                    crate::logger::warn(&format!("[translate] {engine} 失败（省略服务原始响应）"));
                 }
+            }
+            emit("error", result.err().unwrap_or_else(|| "empty".into()));
+            if streamed {
+                EngineResult::Finished
             } else {
-                emit("error", "LLM 连接中断".into());
+                EngineResult::MayFallback
             }
         }
     }
@@ -525,7 +489,7 @@ fn run_capture_and_show(
     if !current() {
         return Ok(());
     }
-    let cfg = crate::settings::current();
+    let cfg = Arc::new(crate::settings::current());
     if (cfg.trigger_mode == crate::settings::TriggerMode::Automatic) != selection.is_some() {
         return Ok(());
     }
@@ -571,11 +535,16 @@ fn run_capture_and_show(
         if !same_window() {
             return Ok(());
         }
-        pipeline
-            .capture
-            .capture_mouse_selection(&anchor, timeout, point.release_overlay, || {
-                current() && same_window() && target_window == crate::desktop_actions::foreground()
-            })
+        pipeline.capture.capture_mouse_selection(
+            &anchor,
+            timeout,
+            point.press.unwrap_or(Point {
+                x: point.x,
+                y: point.y,
+            }),
+            point.release_overlay,
+            || current() && same_window() && target_window == crate::desktop_actions::foreground(),
+        )
     } else {
         pipeline.capture.capture_detailed(&anchor, timeout)
     };
@@ -654,6 +623,7 @@ fn run_capture_and_show(
             crate::webview_memory::prepare_capture(&window)?;
             // 必须先于窗口可见完成，否则亮窗瞬间 WebView 里还是上一次
             // 的旧 DOM——连续取词时肉眼可见"上次文本残留闪一下"。
+            let initial_engine = pipeline.initial_engine(&cfg);
             let event = CapturedEvent {
                 request_id: gen,
                 text: text.clone(),
@@ -674,7 +644,11 @@ fn run_capture_and_show(
                 elapsed_ms: t.elapsed.as_millis() as u64,
                 target_exe: anchor.target_exe,
                 engines: cfg.engines.clone(),
+                engine_names: cfg.engine_names(),
                 result_display: cfg.result_display.clone(),
+                initial_engine: initial_engine.clone(),
+                remember_last_engine: cfg.remembers_engine_tab(),
+                stacked_request: cfg.stacked_request,
                 source_language: direction.source.clone(),
                 detected_source_language: direction.detected_source.clone(),
                 target_language: direction.target.clone(),
@@ -694,11 +668,20 @@ fn run_capture_and_show(
             if !current() {
                 return Ok(());
             }
+            *pipeline.capture_settings.lock().unwrap() = Some((gen, Arc::clone(&cfg)));
             let _ = app.emit("tyl://captured", event);
 
             // 6.5 翻译与窗口显示并行：网络往返（100ms+）不等渲染，
             // 弹窗亮起时译文已在路上（多引擎各自完成即推送）。
-            spawn_translation(app.clone(), pipeline, gen, text, direction);
+            spawn_translation(
+                app.clone(),
+                pipeline,
+                gen,
+                text,
+                direction,
+                cfg,
+                initial_engine,
+            );
 
             // 给前端一帧的渲染时间（事件监听 + SolidJS 细粒度更新）。
             std::thread::sleep(Duration::from_millis(30));
@@ -792,7 +775,7 @@ pub(crate) fn benchmark_present(
 ) -> Result<u64, String> {
     let window = app.get_webview_window("popup").ok_or("no popup")?;
     let gen = pipeline.generation.fetch_add(1, Ordering::SeqCst) + 1;
-    let cfg = crate::settings::current();
+    let cfg = Arc::new(crate::settings::current());
     let direction = translate::resolve_direction(text, &cfg.language_routing);
     let use_dictionary = cfg.dictionary.enabled
         && direction.target == "zh-CN"
@@ -801,6 +784,8 @@ pub(crate) fn benchmark_present(
     let _ = window.center();
     crate::logger::log_str(&format!("[memory-bench] present id={gen}"));
     crate::webview_memory::prepare_capture(&window)?;
+    let initial_engine = pipeline.initial_engine(&cfg);
+    *pipeline.capture_settings.lock().unwrap() = Some((gen, Arc::clone(&cfg)));
     app.emit(
         "tyl://captured",
         CapturedEvent {
@@ -812,16 +797,20 @@ pub(crate) fn benchmark_present(
             },
             elapsed_ms: 0,
             target_exe: None,
-            engines: cfg.engines,
-            result_display: cfg.result_display,
+            engines: cfg.engines.clone(),
+            engine_names: cfg.engine_names(),
+            result_display: cfg.result_display.clone(),
+            initial_engine: initial_engine.clone(),
+            remember_last_engine: cfg.remembers_engine_tab(),
+            stacked_request: cfg.stacked_request,
             source_language: direction.source.clone(),
             detected_source_language: direction.detected_source.clone(),
             target_language: direction.target.clone(),
             translation_revision: 0,
             grow_upward: false,
-            theme: cfg.theme,
-            color_scheme: cfg.color_scheme,
-            language: cfg.language,
+            theme: cfg.theme.clone(),
+            color_scheme: cfg.color_scheme.clone(),
+            language: cfg.language.clone(),
             show_source: cfg.show_source,
             is_word: translate::dictionary::is_single_word(text),
             dictionary: use_dictionary,
@@ -831,7 +820,15 @@ pub(crate) fn benchmark_present(
         },
     )
     .map_err(|e| e.to_string())?;
-    spawn_translation(app.clone(), pipeline, gen, text.into(), direction);
+    spawn_translation(
+        app.clone(),
+        pipeline,
+        gen,
+        text.into(),
+        direction,
+        cfg,
+        initial_engine,
+    );
     std::thread::sleep(Duration::from_millis(30));
     window_ctl::show_focused(&window);
     Ok(gen)
@@ -844,23 +841,40 @@ mod tests {
         let mut requests = super::EngineRequests::default();
         assert!(requests.claim(10, 0, "bing"));
         assert!(!requests.claim(10, 0, "bing"));
-        assert!(requests.claim(10, 0, "llm"));
+        assert!(requests.claim(10, 0, "llm:model-a"));
+        assert!(requests.claim(10, 0, "llm:model-b"));
+        assert!(!requests.claim(10, 0, "llm:model-a"));
         assert!(requests.claim(10, 1, "bing"));
         assert!(!requests.claim(10, 0, "youdao"));
-        assert!(requests.claim(11, 0, "llm"));
+        assert!(requests.claim(11, 0, "llm:model-a"));
         assert_eq!(requests.engines.len(), 1);
     }
     use super::*;
 
     #[test]
+    fn remembered_tab_only_changes_the_first_request_when_enabled_and_available() {
+        let mut cfg = Settings::default();
+        assert_eq!(pick_initial_engine(&cfg, Some("youdao")), Some("bing"));
+        cfg.remember_last_engine = true;
+        assert_eq!(pick_initial_engine(&cfg, Some("youdao")), Some("youdao"));
+        assert_eq!(pick_initial_engine(&cfg, Some("missing")), Some("bing"));
+        assert_eq!(cfg.engines, ["bing", "youdao"]);
+        cfg.result_display = crate::settings::RESULT_DISPLAY_STACKED.into();
+        cfg.stacked_request = StackedRequest::OnDemand;
+        assert_eq!(pick_initial_engine(&cfg, Some("youdao")), Some("bing"));
+    }
+
+    #[test]
     fn fallback_engines_preserve_enabled_order_and_skip_llm() {
         let cfg = crate::settings::Settings {
-            engines: vec!["llm".into(), "iciba".into(), "bing".into(), "youdao".into()],
+            engines: ["llm:a", "iciba", "llm:b", "bing", "youdao"]
+                .map(String::from)
+                .to_vec(),
             ..Default::default()
         };
 
         assert_eq!(
-            fallback_engine_ids(&cfg, Some("bing")),
+            fallback_engine_ids(&cfg, "bing").collect::<Vec<_>>(),
             vec!["iciba", "youdao"]
         );
     }

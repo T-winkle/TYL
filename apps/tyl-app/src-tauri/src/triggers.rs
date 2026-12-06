@@ -70,13 +70,31 @@ pub fn configure(app: &AppHandle, cfg: &Settings) -> Result<(), String> {
     })
 }
 
-pub fn save(app: &AppHandle, cfg: Settings) -> Result<(), String> {
+pub fn save(app: &AppHandle, mut cfg: Settings) -> Result<(), String> {
     let old = settings::current();
+    let engines_changed = cfg.engines != old.engines;
+    // Global drafts do not own model profiles, even if a stale client sent a list.
+    cfg.llm_models.clone_from(&old.llm_models);
     configure(app, &cfg)?;
     if let Err(e) = settings::save(cfg) {
         configure(app, &old).map_err(|restore| format!("{e} ({restore})"))?;
         return Err(e);
     }
+    if engines_changed {
+        invalidate_popup_engines(app);
+    }
     crate::refresh_tray_i18n(app);
     Ok(())
+}
+
+pub(crate) fn invalidate_popup_engines(app: &AppHandle) {
+    // Do not send a previously captured selection using outdated settings.
+    let pipeline = app.state::<Arc<Pipeline>>();
+    pipeline.invalidate();
+    pipeline.clear_capture_settings();
+    if let Some(window) = app.get_webview_window("popup") {
+        if window.is_visible().unwrap_or(false) || crate::window_ctl::passive_visible() {
+            crate::window_ctl::hide(&window);
+        }
+    }
 }

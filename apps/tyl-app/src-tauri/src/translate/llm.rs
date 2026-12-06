@@ -12,6 +12,16 @@ pub struct LlmConfig {
     pub model: String,
 }
 
+impl From<&crate::settings::LlmSettings> for LlmConfig {
+    fn from(settings: &crate::settings::LlmSettings) -> Self {
+        Self {
+            base_url: settings.base_url.clone(),
+            api_key: settings.api_key.clone(),
+            model: settings.model.clone(),
+        }
+    }
+}
+
 /// Accept a base URL or full endpoint without rewriting provider-specific paths.
 pub fn endpoint(base: &str) -> Result<String, String> {
     let mut url = reqwest::Url::parse(base.trim()).map_err(|_| "AI Base URL 格式无效")?;
@@ -38,7 +48,7 @@ pub fn validate(cfg: &LlmConfig) -> Result<(), String> {
         return Err("AI 未配置 API Key".into());
     }
     if cfg.model.trim().is_empty() {
-        return Err("AI 模型名称不能为空".into());
+        return Err("模型 ID 不能为空".into());
     }
     endpoint(&cfg.base_url)?;
     Ok(())
@@ -295,6 +305,8 @@ mod tests {
         status: &str,
         mime: &str,
         body: &str,
+        key: &'static str,
+        model: &'static str,
     ) -> (LlmConfig, std::thread::JoinHandle<()>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -331,7 +343,8 @@ mod tests {
             assert!(request.starts_with("POST /v1/chat/completions "));
             assert!(request
                 .to_ascii_lowercase()
-                .contains("authorization: bearer fixture-key"));
+                .contains(&format!("authorization: bearer {key}")));
+            assert!(request.contains(&format!(r#""model":"{model}""#)));
             assert!(request.contains("\"stream\":true"));
             assert!(!request.contains("temperature"));
             for bytes in response.as_bytes().chunks(11) {
@@ -354,8 +367,8 @@ mod tests {
         (
             LlmConfig {
                 base_url: format!("http://{address}/v1"),
-                api_key: "fixture-key".into(),
-                model: "fixture-model".into(),
+                api_key: key.into(),
+                model: model.into(),
             },
             thread,
         )
@@ -369,7 +382,7 @@ mod tests {
             ("200 OK", "application/json", "{\"choices\":[{\"message\":{\"content\":\"早上好\"}}]}", Some("早上好")),
             ("401 Unauthorized", "application/json", "{\"error\":{\"message\":\"secret-prompt\"}}", None),
         ] {
-            let (cfg, server) = local_response(status, mime, body);
+            let (cfg, server) = local_response(status, mime, body, "fixture-key", "fixture-model");
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
             let mut chunks = String::new();
             let result = crate::runtime::handle().block_on(translate_using(client, &cfg, "Good morning.", "en", "zh-CN", &mut |text| chunks.push_str(&text)));
@@ -380,19 +393,71 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn two_profiles_keep_credentials_and_streams_independent() {
+        super::super::ensure_tls();
+        let (a, server_a) = local_response(
+            "200 OK",
+            "text/event-stream",
+            "data:{\"choices\":[{\"delta\":{\"content\":\"直译\"}}]}\n\ndata:[DONE]\n\n",
+            "fixture-key-a",
+            "fixture-model-a",
+        );
+        let (b, server_b) = local_response(
+            "200 OK",
+            "text/event-stream",
+            "data:{\"choices\":[{\"delta\":{\"content\":\"润色\"}}]}\n\ndata:[DONE]\n\n",
+            "fixture-key-b",
+            "fixture-model-b",
+        );
+        let cfg = |profile: LlmConfig| {
+            LlmConfig::from(&crate::settings::LlmSettings {
+                base_url: profile.base_url,
+                api_key: profile.api_key,
+                model: profile.model,
+            })
+        };
+        let a = cfg(a);
+        let b = cfg(b);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut chunks_a = String::new();
+        let mut chunks_b = String::new();
+        let mut emit_a = |text: String| chunks_a.push_str(&text);
+        let mut emit_b = |text: String| chunks_b.push_str(&text);
+        let (result_a, result_b) = crate::runtime::handle().block_on(async {
+            tokio::join!(
+                translate_using(
+                    client.clone(),
+                    &a,
+                    "Good morning.",
+                    "en",
+                    "zh-CN",
+                    &mut emit_a
+                ),
+                translate_using(client, &b, "Good morning.", "en", "zh-CN", &mut emit_b),
+            )
+        });
+        server_a.join().unwrap();
+        server_b.join().unwrap();
+        assert_eq!(result_a.unwrap(), "直译");
+        assert_eq!(result_b.unwrap(), "润色");
+        assert_eq!(chunks_a, "直译");
+        assert_eq!(chunks_b, "润色");
+    }
     #[test]
     #[ignore = "Opt-in: sends a fixed short phrase to the configured provider"]
     fn configured_provider_smoke() {
         let path =
             std::env::var("TYL_LLM_TEST_SETTINGS").expect("explicit test settings path required");
         let input = std::fs::read_to_string(path).expect("read test config");
-        let settings: crate::settings::Settings =
-            serde_json::from_str(&input).expect("valid settings");
-        let cfg = LlmConfig {
-            base_url: settings.llm.base_url,
-            api_key: settings.llm.api_key,
-            model: settings.llm.model,
-        };
+        let settings = crate::settings::settings_from_json(&input);
+        let model = settings
+            .llm_models
+            .iter()
+            .find(|model| !model.config.api_key.trim().is_empty())
+            .expect("configure at least one AI model for the provider smoke test");
+        let cfg = LlmConfig::from(&model.config);
         let mut chunks = 0;
         let result = crate::runtime::handle().block_on(translate_stream(
             &cfg,

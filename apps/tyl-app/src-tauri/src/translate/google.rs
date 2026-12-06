@@ -3,9 +3,6 @@
 
 use serde_json::Value;
 
-/// 引擎 ID（settings.engine 取值）。
-pub const ENGINE_LLM: &str = "llm";
-
 /// 官方端点（唯一；旧 .com.hk 镜像实测不可用，已删除）。
 fn endpoint() -> &'static str {
     "https://translate.googleapis.com/translate_a/single"

@@ -42,6 +42,7 @@ unsafe extern "system" fn mouse(code: i32, msg: WPARAM, param: LPARAM) -> LRESUL
                 target: root.0 as usize,
                 x: data.pt.x,
                 y: data.pt.y,
+                press: None,
                 release_overlay: None,
             };
             match msg_id {

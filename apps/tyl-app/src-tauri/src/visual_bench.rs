@@ -105,7 +105,8 @@ pub fn run(app: &tauri::AppHandle) -> Result<(), String> {
         app.emit("tyl://captured", CapturedEvent {
             request_id, text: if word { "elegant".into() } else { "A thoughtfully designed tool makes reading easier. Clear hierarchy, comfortable spacing and smooth feedback create a reliable reading experience.".into() },
             source: SourceInfo {kind: "manual", restored: None}, elapsed_ms: 0, target_exe: None,
-            engines: vec!["bing".into()], result_display: "tabs".into(),
+            engines: vec!["bing".into()], engine_names: Default::default(), result_display: "tabs".into(),
+            initial_engine: Some("bing".into()), remember_last_engine: false, stacked_request: Default::default(),
             source_language: "auto".into(), detected_source_language: "en".into(),
             target_language: "zh-CN".into(), translation_revision: 0, grow_upward: false,
             theme: theme.into(), color_scheme: "indigo".into(), language: "zh-CN".into(), show_source: false,

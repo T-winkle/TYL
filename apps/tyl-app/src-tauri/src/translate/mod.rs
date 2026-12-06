@@ -10,6 +10,8 @@ pub mod dictionary;
 pub mod google;
 pub mod iciba;
 pub mod llm;
+#[cfg(any(target_os = "macos", test))]
+mod mac_proxy;
 pub mod mymemory;
 #[cfg(target_os = "windows")]
 pub mod tts;
@@ -43,11 +45,17 @@ fn ensure_tls() {
     });
 }
 
-/// 共享 reqwest Client（连接池复用）。代理设置变更时重建
-/// （client 构建后代理不可变，换代理 = 换 client）。
-static CLIENT: RwLock<Option<reqwest::Client>> = RwLock::new(None);
-/// 上次构建 client 用的代理指纹（检测变更）。
-static CLIENT_PROXY_SIG: RwLock<String> = RwLock::new(String::new());
+#[derive(PartialEq, Eq)]
+struct ProxyKey {
+    config: crate::settings::ProxySettings,
+    windows_proxy: Option<String>,
+    #[cfg(target_os = "macos")]
+    mac_proxy: Option<mac_proxy::ProxyPlan>,
+}
+
+/// Keep the settings and client together so concurrent engines cannot reuse a
+/// connection pool built for a different proxy configuration.
+static CLIENT: RwLock<Option<(ProxyKey, reqwest::Client)>> = RwLock::new(None);
 
 /// 代理设置变化后调用：丢弃旧 client，下次请求用新代理重建。
 pub fn reset_client() {
@@ -58,53 +66,176 @@ pub fn client() -> reqwest::Client {
     use rustls_platform_verifier::ConfigVerifierExt;
     ensure_tls();
 
-    let proxy = crate::settings::current().proxy;
-    // 指纹含 system 模式实际读到的代理地址：用户在 Windows 设置里
-    // 开关/更换系统代理时，sig 变化 → client 重建（否则旧 client 复用
-    // 到进程结束，"跟随系统"名存实亡）。
-    let sys_detected = if proxy.mode == "system" {
-        crate::settings::detect_system_proxy()
-    } else {
-        None
+    let config = crate::settings::current().proxy;
+    let key = ProxyKey {
+        windows_proxy: (config.mode == "system")
+            .then(crate::settings::detect_system_proxy)
+            .flatten(),
+        #[cfg(target_os = "macos")]
+        mac_proxy: mac_proxy::current(&config.mode),
+        config,
     };
-    let sig = format!(
-        "{}|{}|{}",
-        proxy.mode,
-        proxy.url,
-        sys_detected.as_deref().unwrap_or("-")
-    );
-    let sig_changed = *CLIENT_PROXY_SIG.read().unwrap() != sig;
-    if sig_changed {
-        // 代理变了：让旧 client 失效，记录新指纹。
-        *CLIENT.write().unwrap() = None;
-        *CLIENT_PROXY_SIG.write().unwrap() = sig;
+    if let Some((cached_key, client)) = CLIENT.read().unwrap().as_ref() {
+        if *cached_key == key {
+            return client.clone();
+        }
     }
-
-    if let Some(c) = CLIENT.read().unwrap().clone() {
-        return c;
+    let mut cache = CLIENT.write().unwrap();
+    if let Some((cached_key, client)) = cache.as_ref() {
+        if *cached_key == key {
+            return client.clone();
+        }
     }
-    let mut builder = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         // Traditional engine total timeout. LLM overrides it per request;
         // reqwest timeout covers the entire body, not only time to first token.
         .timeout(std::time::Duration::from_secs(15))
         .use_preconfigured_tls(
             rustls::ClientConfig::with_platform_verifier().expect("platform verifier"),
         );
-    match proxy.reqwest_proxy() {
+    let client = configure_proxy(builder, &key)
+        .build()
+        .expect("reqwest client");
+    *cache = Some((key, client.clone()));
+    client
+}
+
+fn configure_proxy(builder: reqwest::ClientBuilder, key: &ProxyKey) -> reqwest::ClientBuilder {
+    // Only the proxy selected in TYL may affect requests. Disable reqwest's
+    // automatic proxy detection before adding any explicitly selected proxy.
+    let builder = builder.no_proxy();
+    #[cfg(target_os = "macos")]
+    if let Some(plan) = &key.mac_proxy {
+        crate::logger::log_str("[net] HTTP client 使用 macOS 系统手动代理");
+        return plan.apply(builder);
+    }
+    match key.config.reqwest_proxy(key.windows_proxy.as_deref()) {
         Some(Ok(p)) => {
-            crate::logger::log_str(&format!("[net] HTTP client 使用代理: mode={}", proxy.mode));
-            builder = builder.proxy(p);
+            crate::logger::log_str(&format!(
+                "[net] HTTP client 使用代理: mode={}",
+                key.config.mode
+            ));
+            builder.proxy(p)
         }
         Some(Err(_)) => {
-            crate::logger::warn("[net] 代理配置无效（忽略代理，直连）");
+            crate::logger::warn("[net] 代理配置无效，使用直连");
+            builder
         }
         None => {
-            crate::logger::log_str(&format!("[net] HTTP client 直连（mode={}）", proxy.mode));
+            crate::logger::log_str(&format!(
+                "[net] HTTP client 使用直连（mode={}）",
+                key.config.mode
+            ));
+            builder
         }
     }
-    let c = builder.build().expect("reqwest client");
-    *CLIENT.write().unwrap() = Some(c.clone());
-    c
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        process::Command,
+        time::Duration,
+    };
+
+    #[test]
+    fn proxy_modes_ignore_environment() {
+        const CHILD: &str = "TYL_PROXY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Set variables only in the child, so parallel tests are unaffected.
+            let unused_proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", unused_proxy.local_addr().unwrap());
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "translate::proxy_tests::proxy_modes_ignore_environment",
+                ])
+                .env(CHILD, "1")
+                .env("HTTP_PROXY", &url)
+                .env("HTTPS_PROXY", &url)
+                .env("ALL_PROXY", &url)
+                .env("http_proxy", &url)
+                .env("https_proxy", &url)
+                .env("all_proxy", &url)
+                .env_remove("NO_PROXY")
+                .env_remove("no_proxy")
+                .env_remove("REQUEST_METHOD")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        ensure_tls();
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", origin.local_addr().unwrap());
+        let url = format!("{endpoint}/test");
+        let cases = [
+            ("off", "", false),
+            ("system", "", false),
+            ("manual", "", false),
+            ("manual", "http://[", false),
+            ("manual", endpoint.as_str(), true),
+            ("system", "", true),
+        ];
+        let proxied_request = format!("GET {url} HTTP/1.1");
+        let expected_requests = cases.map(|(_, _, use_proxy)| use_proxy);
+        let server = std::thread::spawn(move || {
+            for use_proxy in expected_requests {
+                let (mut socket, _) = origin.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut lines = BufReader::new(&socket).lines();
+                let expected = if use_proxy {
+                    proxied_request.as_str()
+                } else {
+                    "GET /test HTTP/1.1"
+                };
+                assert_eq!(lines.next().unwrap().unwrap(), expected);
+                for line in lines {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                    )
+                    .unwrap();
+            }
+        });
+        crate::runtime::handle().block_on(async {
+            for (mode, proxy_url, use_proxy) in cases {
+                let key = ProxyKey {
+                    config: crate::settings::ProxySettings {
+                        mode: mode.into(),
+                        url: proxy_url.into(),
+                    },
+                    windows_proxy: (mode == "system" && use_proxy).then(|| endpoint.clone()),
+                    #[cfg(target_os = "macos")]
+                    mac_proxy: None,
+                };
+                let client = configure_proxy(
+                    reqwest::Client::builder().timeout(Duration::from_secs(3)),
+                    &key,
+                )
+                .build()
+                .unwrap();
+                let response = client.get(&url).send().await.unwrap();
+                assert_eq!(response.text().await.unwrap(), "OK");
+            }
+        });
+        server.join().unwrap();
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

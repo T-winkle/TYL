@@ -1,12 +1,79 @@
 //! 前端可调用的 Tauri commands。
 
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 #[tauri::command]
 pub fn hide_popup(app: AppHandle) {
     crate::logger::log_str("前端请求: hide_popup");
+    app.state::<std::sync::Arc<crate::pipeline::Pipeline>>()
+        .clear_capture_settings();
     if let Some(w) = app.get_webview_window("popup") {
         crate::window_ctl::hide(&w);
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn remember_engine_tab(window: tauri::WebviewWindow, request_id: u64, engine: String) {
+    if window.label() == "popup" {
+        window
+            .state::<std::sync::Arc<crate::pipeline::Pipeline>>()
+            .remember_engine_tab(request_id, engine);
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectPage {
+    Repository,
+    Releases,
+}
+
+/// Open only allowlisted project pages, in the system browser rather than the WebView.
+#[tauri::command]
+pub fn open_project_page(window: tauri::WebviewWindow, page: ProjectPage) -> Result<(), String> {
+    if window.label() != "settings" {
+        return Err("Only Settings can open project pages".into());
+    }
+    let url = match page {
+        ProjectPage::Repository => "https://github.com/T-winkle/TYL",
+        ProjectPage::Releases => "https://github.com/T-winkle/TYL/releases",
+    };
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+        let url: Vec<_> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let result = unsafe {
+            ShellExecuteW(
+                window.hwnd().ok(),
+                w!("open"),
+                PCWSTR(url.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result.0 as isize > 32 {
+            Ok(())
+        } else {
+            Err("Could not open the default browser".into())
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .arg(url)
+            .status()
+            .map_err(|error| error.to_string())?
+            .success()
+            .then_some(())
+            .ok_or_else(|| "Could not open the default browser".into())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = url;
+        Err("Opening project pages is not supported on this platform".into())
     }
 }
 
@@ -29,146 +96,22 @@ pub fn translate_one(
     {
         return;
     }
-    if !crate::pipeline::claim_engine(request_id, translation_revision, &engine) {
+    let pipeline = app.state::<std::sync::Arc<crate::pipeline::Pipeline>>();
+    let Some((cfg, guard)) = pipeline.engine_request(
+        request_id,
+        translation_revision,
+        source_language,
+        target_language,
+        &engine,
+    ) else {
         return;
-    }
+    };
     let rt = crate::runtime::handle().clone();
     std::thread::spawn(move || {
-        emit_translation(
-            &app,
-            request_id,
-            translation_revision,
-            "start",
-            String::new(),
-            &engine,
-        );
-
-        if engine == crate::translate::google::ENGINE_LLM {
-            let cfg = crate::settings::current();
-            if cfg.llm.api_key.trim().is_empty() {
-                emit_translation(
-                    &app,
-                    request_id,
-                    translation_revision,
-                    "error",
-                    "AI 引擎未配置 API Key".into(),
-                    &engine,
-                );
-                return;
-            }
-            let llm_cfg = crate::translate::llm::LlmConfig {
-                base_url: cfg.llm.base_url,
-                api_key: cfg.llm.api_key,
-                model: cfg.llm.model,
-            };
-            let chunk_app = app.clone();
-            let chunk_engine = engine.clone();
-            let mut on_chunk = move |chunk: String| {
-                emit_translation(
-                    &chunk_app,
-                    request_id,
-                    translation_revision,
-                    "chunk",
-                    chunk,
-                    &chunk_engine,
-                );
-            };
-            match rt.block_on(crate::translate::llm::translate_stream(
-                &llm_cfg,
-                &text,
-                &source_language,
-                &target_language,
-                &mut on_chunk,
-            )) {
-                Ok(full) if !full.trim().is_empty() => {
-                    emit_translation(
-                        &app,
-                        request_id,
-                        translation_revision,
-                        "done",
-                        full,
-                        &engine,
-                    );
-                }
-                Ok(_) => {
-                    emit_translation(
-                        &app,
-                        request_id,
-                        translation_revision,
-                        "error",
-                        "empty".into(),
-                        &engine,
-                    );
-                }
-                Err(error) => {
-                    crate::logger::warn(&format!("[translate/llm] request={request_id} {error}"));
-                    emit_translation(
-                        &app,
-                        request_id,
-                        translation_revision,
-                        "error",
-                        error,
-                        &engine,
-                    );
-                }
-            }
-            return;
-        }
-
-        match rt.block_on(crate::pipeline::run_engine(
-            &engine,
-            &text,
-            &source_language,
-            &target_language,
-        )) {
-            Ok(translated) if !translated.trim().is_empty() => {
-                emit_translation(
-                    &app,
-                    request_id,
-                    translation_revision,
-                    "done",
-                    translated,
-                    &engine,
-                );
-            }
-            Ok(_) => emit_translation(
-                &app,
-                request_id,
-                translation_revision,
-                "error",
-                "empty".into(),
-                &engine,
-            ),
-            Err(error) => emit_translation(
-                &app,
-                request_id,
-                translation_revision,
-                "error",
-                error,
-                &engine,
-            ),
-        }
+        rt.block_on(crate::pipeline::translate_engine(
+            &app, &cfg, &guard, &engine, &text,
+        ));
     });
-}
-
-fn emit_translation(
-    app: &AppHandle,
-    request_id: u64,
-    translation_revision: u64,
-    phase: &'static str,
-    text: String,
-    service: &str,
-) {
-    let _ = app.emit(
-        crate::pipeline::TRANSLATE_EVENT,
-        crate::pipeline::TranslateEvent {
-            request_id,
-            translation_revision,
-            phase,
-            text,
-            service: service.into(),
-        },
-    );
 }
 
 /// 弹窗高度自适应（前端量完整卡片自然高度后调用）。
@@ -389,11 +332,7 @@ pub async fn replace_selection(
 /// Tests the entered AI fields without saving them or sending selected text.
 #[tauri::command]
 pub async fn test_llm(config: crate::settings::LlmSettings) -> Result<u64, String> {
-    let config = crate::translate::llm::LlmConfig {
-        base_url: config.base_url,
-        api_key: config.api_key,
-        model: config.model,
-    };
+    let config = crate::translate::llm::LlmConfig::from(&config);
     let started = std::time::Instant::now();
     let result = crate::translate::llm::translate_stream(
         &config,
@@ -415,6 +354,36 @@ pub async fn test_llm(config: crate::settings::LlmSettings) -> Result<u64, Strin
 #[tauri::command]
 pub fn get_settings() -> crate::settings::Settings {
     crate::settings::current()
+}
+
+#[tauri::command]
+pub async fn update_ai_model(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    edit: crate::settings::AiModelEdit,
+) -> Result<crate::settings::AiModelUpdate, String> {
+    if window.label() != "settings" {
+        return Err("AI model settings are only available in the settings window".into());
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let id = edit.id().to_owned();
+        let was_active = crate::settings::current()
+            .engines
+            .iter()
+            .any(|engine| engine == &id);
+        let result = crate::settings::update_ai_model(edit);
+        if result
+            .as_ref()
+            .is_ok_and(|update| was_active || update.engines.contains(&id))
+        {
+            crate::triggers::invalidate_popup_engines(&handle);
+        }
+        let _ = tx.send(result);
+    })
+    .map_err(|e| e.to_string())?;
+    rx.await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

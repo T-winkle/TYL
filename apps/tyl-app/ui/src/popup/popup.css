@@ -431,22 +431,43 @@ body {
   height: 37px;
   display: flex;
   align-items: center;
-  padding: 0 7px 0 12px;
+  padding: 0 7px 0 0;
   gap: 1px;
   border-bottom: 1px solid var(--divider);
   background: var(--input-bg);
 }
+.result-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  align-self: stretch;
+  min-width: 0;
+  padding: 0 3px 0 12px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg);
+  text-align: start;
+  cursor: pointer;
+}
+.result-toggle:hover { color: var(--accent); }
+.result-toggle:focus-visible { outline: 1px solid var(--accent); outline-offset: -2px; }
 .result-engine {
   display: flex;
   align-items: center;
+  min-width: 0;
   gap: 7px;
   font-size: 11.5px;
   font-weight: 600;
 }
+.engine-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.engine-tabs .engine-name { max-width: 180px; }
 .result-state {
   margin-left: auto;
-  margin-right: 6px;
+  flex: none;
   font-size: 10px;
+  white-space: nowrap;
   color: var(--fg-tertiary);
 }
 .result-actions {
@@ -457,12 +478,12 @@ body {
   padding-left: 8px;
   flex: none;
 }
-.collapse-button svg {
+.result-toggle-icon { display: grid; place-items: center; width: 24px; flex: none; color: var(--fg-secondary); }
+.result-toggle[aria-expanded="true"] .result-toggle-icon svg {
   transform: rotate(180deg);
-  transition: transform 150ms var(--ease-pop);
 }
-.collapse-button.collapsed svg {
-  transform: none;
+.result-toggle-icon svg {
+  transition: transform 150ms var(--ease-pop);
 }
 .result-body {
   padding: 11px 13px 15px;

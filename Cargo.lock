@@ -4418,6 +4418,7 @@ name = "tyl-app"
 version = "0.1.0-beta.10"
 dependencies = [
  "block2",
+ "core-foundation",
  "futures-util",
  "hmac",
  "objc2",

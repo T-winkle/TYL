@@ -31,6 +31,8 @@ pub struct Selection {
     pub x: i32,
     pub y: i32,
     #[cfg(target_os = "windows")]
+    pub press: Option<tyl_core::locator::Point>,
+    #[cfg(target_os = "windows")]
     pub release_overlay: Option<usize>,
 }
 
@@ -64,11 +66,19 @@ impl MouseInput {
         self.start = Some(point);
     }
     fn up(&mut self, point: Selection, double: bool) {
-        if self
+        if let Some(_start) = self
             .start
             .take()
-            .is_some_and(|start| point.completes(start, double))
+            .filter(|&start| point.completes(start, double))
         {
+            #[cfg(target_os = "windows")]
+            let point = Selection {
+                press: Some(tyl_core::locator::Point {
+                    x: _start.x,
+                    y: _start.y,
+                }),
+                ..point
+            };
             let _ = self
                 .events
                 .send(Event::Selected(point, self.pipeline.revision()));
@@ -155,6 +165,8 @@ mod tests {
             target: 1,
             x: 20,
             y: 10,
+            #[cfg(target_os = "windows")]
+            press: None,
             #[cfg(target_os = "windows")]
             release_overlay: None,
         };

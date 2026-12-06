@@ -1,6 +1,7 @@
 //! 应用设置：JSON 持久化（exe 同目录 settings.json），热生效。
 //! 热键 / LLM / 代理 / 自启 / 外观与结果布局。
 
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::RwLock;
 
@@ -16,6 +17,15 @@ pub enum TriggerMode {
     Hotkey,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StackedRequest {
+    OnDemand,
+    #[default]
+    #[serde(other)]
+    Parallel,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Settings {
@@ -25,10 +35,12 @@ pub struct Settings {
     pub hotkey: String,
     pub trigger_mode: TriggerMode,
     /// 启用的引擎（有序，第一个 = 主引擎/默认展示；弹窗 tab 顺序同此）。
-    /// 可选 id 由 ENGINE_IDS 统一维护。
+    /// Built-in IDs or stable IDs from `llm_models`.
     pub engines: Vec<String>,
-    /// 翻译结果展示："tabs"（按需切换）| "stacked"（全部展开并行请求）。
+    /// 翻译结果布局："tabs"（横向标签）| "stacked"（纵向列表）。
     pub result_display: String,
+    pub remember_last_engine: bool,
+    pub stacked_request: StackedRequest,
     /// Source detection and target routing preferences.
     pub language_routing: LanguageRoutingSettings,
     /// "system" | "light" | "dark".
@@ -37,8 +49,8 @@ pub struct Settings {
     pub color_scheme: String,
     /// Whether the popup shows the captured source text.
     pub show_source: bool,
-    /// LLM（OpenAI 兼容）。engines 含 "llm" 时使用。
-    pub llm: LlmSettings,
+    /// OpenAI-compatible profiles. Only IDs in `engines` are enabled.
+    pub llm_models: Vec<LlmModel>,
     /// 网络代理。
     pub proxy: ProxySettings,
     /// 词典卡片与词典数据源（与文本翻译引擎独立）。
@@ -48,16 +60,118 @@ pub struct Settings {
     pub log_level: crate::logger::Level,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct LlmSettings {
-    pub enabled: bool,
     pub base_url: String,
     pub api_key: String,
     pub model: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LlmModel {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(flatten)]
+    pub config: LlmSettings,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum AiModelEdit {
+    Save { model: LlmModel },
+    Remove { id: String },
+}
+
+#[derive(Serialize)]
+pub struct AiModelUpdate {
+    pub models: Vec<LlmModel>,
+    pub engines: Vec<String>,
+}
+
+impl AiModelEdit {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Save { model } => &model.id,
+            Self::Remove { id } => id,
+        }
+    }
+
+    fn apply(self, settings: &mut Settings) -> Result<(), String> {
+        if !is_ai_id(self.id()) {
+            return Err("AI 引擎标识无效".into());
+        }
+        match self {
+            Self::Save { mut model } => {
+                model.name = model.name.trim().to_owned();
+                model.config.base_url = model.config.base_url.trim().to_owned();
+                model.config.api_key = model.config.api_key.trim().to_owned();
+                model.config.model = model.config.model.trim().to_owned();
+                if model.name.chars().count() > 60 {
+                    return Err("显示名称不能超过 60 个字符".into());
+                }
+                use crate::translate::llm::{validate, LlmConfig};
+                validate(&LlmConfig::from(&model.config))?;
+                if let Some(existing) = settings
+                    .llm_models
+                    .iter_mut()
+                    .find(|item| item.id == model.id)
+                {
+                    *existing = model;
+                } else {
+                    settings.engines.push(model.id.clone());
+                    settings.llm_models.push(model);
+                }
+            }
+            Self::Remove { id } => {
+                if settings.engines.len() == 1 && settings.engines[0] == id {
+                    return Err("至少需要保留一个翻译引擎".into());
+                }
+                settings.llm_models.retain(|model| model.id != id);
+                settings.engines.retain(|engine| engine != &id);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl LlmModel {
+    fn label(&self) -> &str {
+        if self.name.trim().is_empty() {
+            self.config.model.trim()
+        } else {
+            self.name.trim()
+        }
+    }
+}
+
+impl Settings {
+    pub(crate) fn remembers_engine_tab(&self) -> bool {
+        self.result_display == RESULT_DISPLAY_TABS && self.remember_last_engine
+    }
+
+    pub(crate) fn requests_all_engines(&self) -> bool {
+        self.result_display == RESULT_DISPLAY_STACKED
+            && self.stacked_request == StackedRequest::Parallel
+    }
+
+    pub fn ai_model(&self, engine: &str) -> Option<&LlmModel> {
+        self.llm_models.iter().find(|model| model.id == engine)
+    }
+
+    /// Only presentation data crosses into the popup; no Base URLs or keys.
+    pub fn engine_names(&self) -> BTreeMap<String, String> {
+        self.engines
+            .iter()
+            .filter_map(|id| self.ai_model(id))
+            .filter(|model| !model.label().is_empty())
+            .map(|model| (model.id.clone(), model.label().into()))
+            .collect()
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct ProxySettings {
     /// "off" | "system" | "manual"
@@ -142,11 +256,13 @@ impl Default for Settings {
             trigger_mode: TriggerMode::Hotkey,
             engines: vec!["bing".into(), "youdao".into()],
             result_display: RESULT_DISPLAY_TABS.into(),
+            remember_last_engine: false,
+            stacked_request: StackedRequest::Parallel,
             language_routing: LanguageRoutingSettings::default(),
             theme: "system".into(),
             color_scheme: "indigo".into(),
             show_source: false,
-            llm: LlmSettings::default(),
+            llm_models: Vec::new(),
             proxy: ProxySettings::default(),
             dictionary: DictionarySettings::default(),
             gpu_acceleration: false,
@@ -158,7 +274,6 @@ impl Default for Settings {
 impl Default for LlmSettings {
     fn default() -> Self {
         Self {
-            enabled: false,
             base_url: "https://api.openai.com/v1".into(),
             api_key: String::new(),
             model: "gpt-4o-mini".into(),
@@ -205,9 +320,19 @@ pub fn settings_path() -> PathBuf {
 }
 
 /// 合法引擎 id。
-pub const ENGINE_IDS: [&str; 7] = [
-    "bing", "youdao", "yandex", "iciba", "google", "mymemory", "llm",
-];
+pub const ENGINE_IDS: [&str; 6] = ["bing", "youdao", "yandex", "iciba", "google", "mymemory"];
+const LEGACY_LLM: &str = "llm";
+const MIGRATED_LLM: &str = "llm:legacy";
+
+pub fn is_ai_id(id: &str) -> bool {
+    id.strip_prefix("llm:").is_some_and(|suffix| {
+        !suffix.is_empty()
+            && suffix.len() <= 64
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
 pub const RESULT_DISPLAY_TABS: &str = "tabs";
 pub const RESULT_DISPLAY_STACKED: &str = "stacked";
 pub const LANGUAGE_MODE_SMART: &str = "smart";
@@ -231,7 +356,7 @@ pub fn load() -> Settings {
     s
 }
 
-fn settings_from_json(json: &str) -> Settings {
+pub(crate) fn settings_from_json(json: &str) -> Settings {
     let Ok(mut stored) = serde_json::from_str::<Value>(json) else {
         return Settings::default();
     };
@@ -243,17 +368,18 @@ fn settings_from_json(json: &str) -> Settings {
         let primary = stored
             .get("engine")
             .and_then(Value::as_str)
-            .filter(|id| ENGINE_IDS.contains(id));
+            .filter(|id| ENGINE_IDS.contains(id) || *id == LEGACY_LLM);
         let engines: Vec<_> = primary
             .into_iter()
-            .chain(ENGINE_IDS.into_iter().filter(|id| {
+            .chain(ENGINE_IDS.into_iter().chain([LEGACY_LLM]).filter(|id| {
                 Some(*id) != primary && enabled.get(*id).and_then(Value::as_bool) == Some(true)
             }))
             .collect();
         stored["engines"] = serde_json::json!(engines);
     }
+    migrate_llm(&mut stored);
     let mut s = serde_json::from_value::<Settings>(stored).unwrap_or_default();
-    retain_supported_engines(&mut s.engines);
+    normalize_engines(&mut s);
     if s.engines.is_empty() {
         s.engines = Settings::default().engines;
     }
@@ -279,7 +405,7 @@ pub fn save(mut s: Settings) -> Result<(), String> {
     normalize_appearance(&mut s);
     normalize_dictionary(&mut s);
     normalize_language_routing(&mut s);
-    retain_supported_engines(&mut s.engines);
+    normalize_engines(&mut s);
     if s.engines.is_empty() {
         return Err("至少需要启用一个翻译引擎".into());
     }
@@ -289,6 +415,26 @@ pub fn save(mut s: Settings) -> Result<(), String> {
     ) {
         s.result_display = RESULT_DISPLAY_TABS.into();
     }
+    let log_level = s.log_level;
+    persist(s)?;
+    crate::logger::set_level(log_level);
+    Ok(())
+}
+
+/// Called on the application event loop, like global saves. Read and patch the
+/// current settings there so neither operation can overwrite the other's data.
+pub fn update_ai_model(edit: AiModelEdit) -> Result<AiModelUpdate, String> {
+    let mut settings = current();
+    edit.apply(&mut settings)?;
+    let update = AiModelUpdate {
+        models: settings.llm_models.clone(),
+        engines: settings.engines.clone(),
+    };
+    persist(settings)?;
+    Ok(update)
+}
+
+fn persist(s: Settings) -> Result<(), String> {
     let path = settings_path();
     let json = serde_json::to_string_pretty(&s).map_err(|error| error.to_string())?;
     #[cfg(target_os = "macos")]
@@ -296,14 +442,53 @@ pub fn save(mut s: Settings) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     let written = std::fs::write(path, json);
     written.map_err(|error| format!("写入失败: {error}"))?;
-    *SETTINGS.write().unwrap() = Some(s.clone());
-    crate::logger::set_level(s.log_level);
+    *SETTINGS.write().unwrap() = Some(s);
     Ok(())
 }
 
-fn retain_supported_engines(engines: &mut Vec<String>) {
-    engines.retain(|engine| ENGINE_IDS.contains(&engine.as_str()));
-    engines.dedup();
+fn migrate_llm(stored: &mut Value) {
+    // Never resurrect the old profile once a new-format list has been saved,
+    // even if that list is now empty because the user removed the model.
+    if stored.get("llm_models").is_some() {
+        return;
+    }
+    let legacy: LlmSettings = stored
+        .get("llm")
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default();
+    let defaults = LlmSettings::default();
+    let mut was_enabled = false;
+    if let Some(engines) = stored.get_mut("engines").and_then(Value::as_array_mut) {
+        for id in engines
+            .iter_mut()
+            .filter(|id| id.as_str() == Some(LEGACY_LLM))
+        {
+            *id = Value::from(MIGRATED_LLM);
+            was_enabled = true;
+        }
+    }
+    if was_enabled
+        || !legacy.api_key.trim().is_empty()
+        || legacy.base_url != defaults.base_url
+        || legacy.model != defaults.model
+    {
+        stored["llm_models"] = serde_json::json!([LlmModel {
+            id: MIGRATED_LLM.into(),
+            name: String::new(),
+            config: legacy,
+        }]);
+    }
+}
+
+fn normalize_engines(settings: &mut Settings) {
+    let mut profiles = HashSet::new();
+    settings
+        .llm_models
+        .retain(|model| is_ai_id(&model.id) && profiles.insert(model.id.clone()));
+    let mut seen = HashSet::new();
+    settings.engines.retain(|id| {
+        (ENGINE_IDS.contains(&id.as_str()) || profiles.contains(id)) && seen.insert(id.clone())
+    });
 }
 
 #[cfg(target_os = "macos")]
@@ -376,12 +561,14 @@ fn normalize_language_routing(s: &mut Settings) {
 }
 
 impl ProxySettings {
-    /// 解析代理 URL 为 reqwest 输入。None = 不显式代理。
+    /// 解析代理 URL 为 reqwest 输入。None = 直连。
     /// - manual：用用户填的 url（http/socks5）
-    /// - system：读 Windows IE/WinINET 代理（注册表 Internet Settings），
-    ///   形如 "http=127.0.0.1:7890;https=..." 或 ProxyServer 单值
-    /// - off：直连
-    pub fn reqwest_proxy(&self) -> Option<Result<reqwest::Proxy, String>> {
+    /// - system：使用已读取的 Windows 手动代理；macOS 由网络层分协议处理
+    /// - off：直连，不使用代理
+    pub fn reqwest_proxy(
+        &self,
+        system_proxy: Option<&str>,
+    ) -> Option<Result<reqwest::Proxy, String>> {
         match self.mode.as_str() {
             "manual" => {
                 let url = self.url.trim();
@@ -391,15 +578,14 @@ impl ProxySettings {
                     Some(reqwest::Proxy::all(url).map_err(|e| format!("代理地址无效: {e}")))
                 }
             }
-            "system" => system_proxy()
-                .map(|u| reqwest::Proxy::all(&u).map_err(|e| format!("系统代理无效: {e}"))),
+            "system" => system_proxy
+                .map(|u| reqwest::Proxy::all(u).map_err(|e| format!("系统代理无效: {e}"))),
             _ => None,
         }
     }
 }
 
-/// 检测当前系统代理（供 client 指纹使用；与 reqwest_proxy 的读取共享
-/// 一次注册表开销）。返回 None = 未启用。
+/// 读取 Windows 手动代理供客户端缓存及路由共用；其他系统返回 None。
 pub fn detect_system_proxy() -> Option<String> {
     system_proxy()
 }
@@ -518,11 +704,30 @@ mod tests {
     fn old_settings_default_to_tab_results() {
         let settings: Settings = serde_json::from_str(r#"{"hotkey":"alt+e"}"#).unwrap();
         assert_eq!(settings.result_display, RESULT_DISPLAY_TABS);
+        assert!(!settings.remembers_engine_tab());
+        assert_eq!(settings.stacked_request, StackedRequest::Parallel);
         assert_eq!(settings.language, crate::i18n::SYSTEM);
         assert_eq!(settings.color_scheme, "indigo");
         assert!(!settings.show_source);
         assert!(!settings.gpu_acceleration);
         assert_eq!(settings.log_level, crate::logger::Level::Info);
+    }
+
+    #[test]
+    fn result_modes_keep_independent_preferences_and_legacy_parallel_behavior() {
+        let legacy: Settings = serde_json::from_str(r#"{"result_display":"stacked"}"#).unwrap();
+        assert!(legacy.requests_all_engines());
+        let mut settings: Settings = serde_json::from_str(
+            r#"{"result_display":"stacked","remember_last_engine":true,"stacked_request":"on_demand"}"#,
+        )
+        .unwrap();
+        assert!(!settings.requests_all_engines());
+        assert!(!settings.remembers_engine_tab());
+        settings.result_display = RESULT_DISPLAY_TABS.into();
+        let value = serde_json::to_value(&settings).unwrap();
+        assert_eq!(value["stacked_request"], "on_demand");
+        assert!(settings.remembers_engine_tab());
+        assert!(!settings.requests_all_engines());
     }
 
     #[test]
@@ -557,6 +762,133 @@ mod tests {
         ] {
             assert_eq!(settings_from_json(json).engines, expected);
         }
+    }
+
+    #[test]
+    fn migrates_single_ai_profile_with_credentials_and_priority_intact() {
+        for engines in [r#"["llm","bing"]"#, r#"{"llm":true,"bing":true}"#] {
+            let config = format!(
+                r#"{{"engine":"llm","engines":{engines},"llm":{{"base_url":"https://example.invalid/v1","api_key":"fixture","model":"custom-model"}}}}"#
+            );
+            let old = settings_from_json(&config);
+            assert_eq!(old.engines, ["llm:legacy", "bing"]);
+            let profile = &old.llm_models[0];
+            assert_eq!(profile.config.api_key, "fixture");
+            assert_eq!(profile.config.base_url, "https://example.invalid/v1");
+            assert_eq!(old.engine_names()["llm:legacy"], "custom-model");
+            let persisted = serde_json::to_string(&old).unwrap();
+            assert_eq!(settings_from_json(&persisted).llm_models, old.llm_models);
+        }
+        let disabled = settings_from_json(r#"{"llm":{"api_key":"fixture"}}"#);
+        assert_eq!(disabled.llm_models.len(), 1);
+        assert_eq!(disabled.engines, ["bing", "youdao"]);
+        assert!(settings_from_json(r#"{"llm":{"enabled":false}}"#)
+            .llm_models
+            .is_empty());
+        assert!(
+            settings_from_json(r#"{"llm_models":[],"llm":{"api_key":"fixture"}}"#)
+                .llm_models
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn profiles_have_distinct_stable_ids_and_only_labels_go_to_the_popup() {
+        let settings = settings_from_json(
+            r#"{
+            "engines":["llm:a","bing","llm:b","llm:a","llm:deleted","llm"],
+            "llm_models":[
+                {"id":"llm:a","name":"  Model A  ","model":"same","api_key":"secret-a"},
+                {"id":"llm:b","name":"Model B","model":"same","api_key":"secret-b"},
+                {"id":"llm:a","name":"Duplicate ID"},
+                {"id":"bing","name":"Invalid ID"},
+                {"id":"llm:disabled","name":"Disabled"}
+            ]
+        }"#,
+        );
+        assert_eq!(settings.engines, ["llm:a", "bing", "llm:b"]);
+        assert_eq!(settings.llm_models.len(), 3);
+        assert_eq!(
+            settings.ai_model("llm:b").unwrap().config.api_key,
+            "secret-b"
+        );
+        assert_eq!(
+            serde_json::to_string(&settings.engine_names()).unwrap(),
+            r#"{"llm:a":"Model A","llm:b":"Model B"}"#
+        );
+    }
+
+    #[test]
+    fn new_model_validates_and_appends_without_reordering_enabled_engines() {
+        let mut settings = Settings {
+            engines: vec!["youdao".into(), "bing".into()],
+            result_display: RESULT_DISPLAY_STACKED.into(),
+            ..Settings::default()
+        };
+        let mut model = LlmModel {
+            id: "llm:new".into(),
+            name: "  My model  ".into(),
+            config: LlmSettings {
+                model: "   ".into(),
+                api_key: " fixture-key ".into(),
+                base_url: "https://example.invalid/v1".into(),
+            },
+        };
+        assert!(AiModelEdit::Save {
+            model: model.clone()
+        }
+        .apply(&mut settings)
+        .is_err());
+        assert!(settings.llm_models.is_empty());
+        model.config.model = " fixture-model ".into();
+        model.config.base_url = "https://user:password@example.invalid".into();
+        assert!(AiModelEdit::Save {
+            model: model.clone()
+        }
+        .apply(&mut settings)
+        .is_err());
+        model.config.base_url = " https://example.invalid/v1 ".into();
+        AiModelEdit::Save { model }.apply(&mut settings).unwrap();
+        assert_eq!(settings.engines, ["youdao", "bing", "llm:new"]);
+        assert_eq!(settings.result_display, RESULT_DISPLAY_STACKED);
+        let saved = settings.ai_model("llm:new").unwrap();
+        assert_eq!(saved.label(), "My model");
+        assert_eq!(saved.config.model, "fixture-model");
+        assert_eq!(saved.config.api_key, "fixture-key");
+    }
+
+    #[test]
+    fn editing_preserves_enabled_state_and_removal_keeps_an_engine() {
+        let mut settings = settings_from_json(
+            r#"{
+            "engines":["llm:a","bing"],
+            "llm_models":[{"id":"llm:a","model":"fixture","api_key":"fixture"}, {"id":"llm:b","api_key":"fixture"}]
+        }"#,
+        );
+        let id = "llm:a".to_owned();
+        let mut changed = settings.ai_model(&id).unwrap().clone();
+        changed.name = "Renamed".into();
+        AiModelEdit::Save { model: changed }
+            .apply(&mut settings)
+            .unwrap();
+        assert_eq!(settings.engines, ["llm:a", "bing"]);
+        assert_eq!(settings.engine_names()["llm:a"], "Renamed");
+        let mut disabled = settings.ai_model("llm:b").unwrap().clone();
+        disabled.name = "Still disabled".into();
+        AiModelEdit::Save { model: disabled }
+            .apply(&mut settings)
+            .unwrap();
+        assert_eq!(settings.engines, ["llm:a", "bing"]);
+        settings.engines = vec![id.clone()];
+        assert!(AiModelEdit::Remove { id: id.clone() }
+            .apply(&mut settings)
+            .is_err());
+        assert!(settings.ai_model(&id).is_some());
+        settings.engines.push("bing".into());
+        AiModelEdit::Remove { id }.apply(&mut settings).unwrap();
+        assert_eq!(settings.engines, ["bing"]);
+        assert_eq!(settings.llm_models.len(), 1);
+        assert!(settings.ai_model("llm:b").is_some());
     }
 
     #[test]
@@ -614,6 +946,17 @@ mod tests {
                 serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
             assert_eq!(restored.gpu_acceleration, enabled);
         }
+    }
+
+    #[test]
+    fn retired_settings_motion_does_not_break_old_settings() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"settings_motion":"off","theme":"dark"}"#).unwrap();
+        assert_eq!(settings.theme, "dark");
+        assert!(serde_json::to_value(settings)
+            .unwrap()
+            .get("settings_motion")
+            .is_none());
     }
 
     #[test]
