@@ -1,0 +1,22 @@
+crates/tyl-platform/src/macos.rs
+  s_5e0633b3b15b12::t_0283b8ed285550 11,76-77,84-85,90,96,102,106,114-117,120-126,130,133,135,139-140,154-155
+  s_5e0633b3b15b12::t_afe169cf24aa43 103-105,107-113
+  s_5e0633b3b15b12::t_74e61755e2e62e 118-119,136-138
+  s_5e0633b3b15b12::t_225733fed13a8a 144-146
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "4826ca8e720f2a1140e45c960278abaf756e5c9b",
+  "prompts": {},
+  "sessions": {
+    "s_5e0633b3b15b12": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1fce7-199e-74a1-9714-12ba57ed8fd9",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Joyee <joyee@U-6XD9560Q-0629.local>"
+    }
+  }
+}
