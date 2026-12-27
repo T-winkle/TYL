@@ -8,7 +8,7 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::{NSScreen, NSWorkspace};
 use objc2_application_services::{
     kAXTrustedCheckOptionPrompt, AXError, AXIsProcessTrusted, AXIsProcessTrustedWithOptions,
-    AXUIElement, AXValue, AXValueType,
+    AXTextMarkerRange, AXUIElement, AXValue, AXValueType,
 };
 use objc2_core_foundation::{
     CFBoolean, CFDictionary, CFRetained, CFString, CFType, CGRect, ConcreteType,
@@ -73,46 +73,77 @@ impl TextCapture for MacCapture {
 
         let started = Instant::now();
         let system = unsafe { AXUIElement::new_system_wide() };
-        // The system-wide timeout applies to each of the five possible AX calls below.
-        let status = unsafe { system.set_messaging_timeout(deadline.as_secs_f32() / 5.0) };
+        // At most six AX calls including the marker range, its text and its bounds.
+        let status = unsafe { system.set_messaging_timeout(deadline.as_secs_f32() / 6.0) };
         if status != AXError::Success {
             return Err(CaptureError::Channel(format!(
                 "AX timeout setup failed ({})",
                 status.0
             )));
         }
-        let focused: CFRetained<AXUIElement> = attribute(&system, "AXFocusedUIElement")?;
-        if attribute::<CFString>(&focused, "AXSubrole")
+        let focused: CFRetained<AXUIElement> = attribute(&system, "AXFocusedUIElement", None)?;
+        if attribute::<CFString>(&focused, "AXSubrole", None)
             .is_ok_and(|role| *role == *CFString::from_static_str("AXSecureTextField"))
         {
             return Err(CaptureError::NoText("secure text field".into()));
         }
-        let text = attribute::<CFString>(&focused, "AXSelectedText")?.to_string();
-        if text.trim().is_empty() {
-            return Err(CaptureError::NoText("empty selection".into()));
-        }
+        let (text, selection_rect) = selection(&focused)?;
         Ok(CapturedText {
             text,
             editable: None,
             selection_id: None,
             source: CaptureSource::Uia,
-            selection_rect: selection_bounds(&focused),
+            selection_rect,
             elapsed: started.elapsed(),
         })
     }
 }
 
+fn selection(element: &AXUIElement) -> Result<(String, Option<Rect>), CaptureError> {
+    let text = match attribute::<CFString>(element, "AXSelectedText", None) {
+        Ok(text) => text.to_string(),
+        Err(CaptureError::NoText(_)) => String::new(),
+        Err(error) => return Err(error),
+    };
+    if !text.trim().is_empty() {
+        let bounds = attribute::<AXValue>(element, "AXSelectedTextRange", None)
+            .ok()
+            .filter(|range| unsafe { range.r#type() } == AXValueType::CFRange)
+            .and_then(|range| selection_bounds(element, "AXBoundsForRange", &range));
+        return Ok((text, bounds));
+    }
+
+    // An embedded PDF may focus its document container, exposing only a marker range.
+    let range = attribute::<AXTextMarkerRange>(element, "AXSelectedTextMarkerRange", None)?;
+    let text =
+        attribute::<CFString>(element, "AXStringForTextMarkerRange", Some(&range))?.to_string();
+    if text.trim().is_empty() {
+        return Err(CaptureError::NoText("empty selection".into()));
+    }
+    let bounds = selection_bounds(element, "AXBoundsForTextMarkerRange", &range);
+    Ok((text, bounds))
+}
+
 fn attribute<T: ConcreteType>(
     element: &AXUIElement,
     name: &'static str,
+    parameter: Option<&CFType>,
 ) -> Result<CFRetained<T>, CaptureError> {
     let mut value = ptr::null();
+    let key = CFString::from_static_str(name);
     let status = unsafe {
-        element.copy_attribute_value(&CFString::from_static_str(name), NonNull::from(&mut value))
+        match parameter {
+            Some(range) => {
+                element.copy_parameterized_attribute_value(&key, range, NonNull::from(&mut value))
+            }
+            None => element.copy_attribute_value(&key, NonNull::from(&mut value)),
+        }
     };
     match status {
         AXError::Success => retained_value(value).ok_or_else(|| CaptureError::NoText(name.into())),
-        AXError::NoValue | AXError::AttributeUnsupported => Err(CaptureError::NoText(name.into())),
+        AXError::NoValue
+        | AXError::AttributeUnsupported
+        | AXError::ParameterizedAttributeUnsupported => Err(CaptureError::NoText(name.into())),
         _ => Err(CaptureError::Channel(format!(
             "{name} failed ({})",
             status.0
@@ -120,23 +151,8 @@ fn attribute<T: ConcreteType>(
     }
 }
 
-fn selection_bounds(element: &AXUIElement) -> Option<Rect> {
-    let range: CFRetained<AXValue> = attribute(element, "AXSelectedTextRange").ok()?;
-    if unsafe { range.r#type() } != AXValueType::CFRange {
-        return None;
-    }
-    let mut value = ptr::null();
-    let status = unsafe {
-        element.copy_parameterized_attribute_value(
-            &CFString::from_static_str("AXBoundsForRange"),
-            &range,
-            NonNull::from(&mut value),
-        )
-    };
-    if status != AXError::Success {
-        return None;
-    }
-    let bounds: CFRetained<AXValue> = retained_value(value)?;
+fn selection_bounds(element: &AXUIElement, name: &'static str, range: &CFType) -> Option<Rect> {
+    let bounds = attribute::<AXValue>(element, name, Some(range)).ok()?;
     let mut rect = CGRect::default();
     if unsafe { bounds.value(AXValueType::CGRect, NonNull::from(&mut rect).cast()) }
         && !rect.is_empty()
