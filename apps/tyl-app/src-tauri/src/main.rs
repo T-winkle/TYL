@@ -6,6 +6,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod credentials;
 #[cfg(target_os = "windows")]
 mod desktop_actions;
 mod gpu;
@@ -153,6 +154,13 @@ fn main() {
             commands::fit_popup_height,
             commands::speak,
             commands::pronunciation_audio,
+            commands::local_pronunciation_audio,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            commands::choose_excluded_app,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            commands::choose_local_dictionary,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            commands::choose_dictionary_audio,
             commands::copy_translation,
             #[cfg(target_os = "windows")]
             commands::replace_selection,

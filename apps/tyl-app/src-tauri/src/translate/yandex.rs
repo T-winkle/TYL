@@ -46,7 +46,7 @@ async fn request_with_retry(text: &str, direction: &str) -> Result<String, Strin
 }
 
 async fn request(text: &str, direction: &str) -> Result<String, String> {
-    let response = super::client()
+    let response = super::client()?
         .post(ENDPOINT)
         .query(&[
             ("ucid", current_ucid()),

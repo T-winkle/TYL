@@ -192,7 +192,7 @@ pub async fn translate_stream(
     on_chunk: &mut (dyn FnMut(String) + Send),
 ) -> Result<String, String> {
     validate(cfg)?;
-    translate_using(super::client(), cfg, text, source, target, on_chunk).await
+    translate_using(super::client()?, cfg, text, source, target, on_chunk).await
 }
 
 async fn translate_using(
@@ -203,6 +203,43 @@ async fn translate_using(
     target: &str,
     on_chunk: &mut (dyn FnMut(String) + Send),
 ) -> Result<String, String> {
+    let body = translation_body(cfg.model.trim(), text, source, target);
+    let request = client
+        .post(endpoint(&cfg.base_url)?)
+        .bearer_auth(cfg.api_key.trim())
+        .json(&body);
+    stream_completion(request, on_chunk, http_error).await
+}
+
+pub(crate) async fn translate_bilibili(
+    text: &str,
+    source: &str,
+    target: &str,
+    on_chunk: &mut (dyn FnMut(String) + Send),
+) -> Result<String, String> {
+    let request = bilibili_request(&super::client()?, text, source, target);
+    // The public service has no user credentials or configurable model.
+    stream_completion(request, on_chunk, |status| {
+        format!("bilibili HTTP {status}")
+    })
+    .await
+}
+
+fn bilibili_request(
+    client: &reqwest::Client,
+    text: &str,
+    source: &str,
+    target: &str,
+) -> reqwest::RequestBuilder {
+    let mut body = translation_body("Index-Translate-35B-A3B", text, source, target);
+    body["temperature"] = json!(0);
+    body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+    client
+        .post("https://index-translate.bilibili.com/v1/chat/completions")
+        .json(&body)
+}
+
+fn translation_body(model: &str, text: &str, source: &str, target: &str) -> Value {
     let target_name = language_name(target);
     let direction = if source == "auto" {
         format!("Translate the user's text to {target_name}.")
@@ -213,19 +250,23 @@ async fn translate_using(
         )
     };
     // Reasoning models may reject optional sampling parameters (temperature).
-    let body = json!({
-        "model": cfg.model.trim(), "stream": true,
+    json!({
+        "model": model, "stream": true,
         "messages": [
             {"role": "system", "content": format!("You are a translation engine. {direction} Output ONLY the translation, no explanations, no quotes.")},
             {"role": "user", "content": text}
         ]
-    });
+    })
+}
+
+async fn stream_completion(
+    request: reqwest::RequestBuilder,
+    on_chunk: &mut (dyn FnMut(String) + Send),
+    status_error: fn(u16) -> String,
+) -> Result<String, String> {
     let started = std::time::Instant::now();
-    let response = client
-        .post(endpoint(&cfg.base_url)?)
+    let response = request
         .timeout(Duration::from_secs(120))
-        .bearer_auth(cfg.api_key.trim())
-        .json(&body)
         .send()
         .await
         .map_err(|e| {
@@ -236,7 +277,7 @@ async fn translate_using(
             }
         })?;
     if !response.status().is_success() {
-        return Err(http_error(response.status().as_u16()));
+        return Err(status_error(response.status().as_u16()));
     }
     let is_json = response
         .headers()
@@ -301,6 +342,29 @@ fn language_name(language: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bilibili_uses_the_public_stream_without_credentials() {
+        super::super::ensure_tls();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = bilibili_request(&client, "Good morning.", "auto", "zh-CN")
+            .build()
+            .unwrap();
+        assert_eq!(
+            request.url().as_str(),
+            "https://index-translate.bilibili.com/v1/chat/completions"
+        );
+        assert!(!request
+            .headers()
+            .contains_key(reqwest::header::AUTHORIZATION));
+        let body: Value =
+            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(body["model"], "Index-Translate-35B-A3B");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(body["messages"][1]["content"], "Good morning.");
+    }
+
     fn local_response(
         status: &str,
         mime: &str,
@@ -416,6 +480,7 @@ mod tests {
                 base_url: profile.base_url,
                 api_key: profile.api_key,
                 model: profile.model,
+                ..Default::default()
             })
         };
         let a = cfg(a);
@@ -455,7 +520,10 @@ mod tests {
         let model = settings
             .llm_models
             .iter()
-            .find(|model| !model.config.api_key.trim().is_empty())
+            .find(|model| {
+                model.config.provider == crate::settings::Provider::Openai
+                    && !model.config.api_key.trim().is_empty()
+            })
             .expect("configure at least one AI model for the provider smoke test");
         let cfg = LlmConfig::from(&model.config);
         let mut chunks = 0;

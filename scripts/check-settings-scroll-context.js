@@ -21,7 +21,7 @@ async (page) => {
   await page.getByRole('button',{name:'翻译',exact:true}).click();
   await settle();
   check(Math.abs((await scroll.evaluate(el => el.scrollTop))-translation) <= 1,'Translation scroll restored');
-  await page.getByRole('button',{name:'添加 AI 引擎',exact:true}).click();
+  await page.getByRole('button',{name:'添加引擎',exact:true}).click();
   const menu = await page.getByLabel('API Key',{exact:true}).evaluate(el => {
     const event = new MouseEvent('contextmenu',{bubbles:true,cancelable:true,button:2});
     const dispatched = el.dispatchEvent(event);

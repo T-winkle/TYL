@@ -28,6 +28,8 @@ pub struct DictEntry {
     pub senses: Vec<SenseGroup>,
     /// 考试标签（CET4/CET6/考研…）
     pub exam_types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<super::local_dictionary::LocalEntry>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

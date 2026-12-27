@@ -33,6 +33,8 @@ async (page) => {
   await event(202,'error','timeout');
   check(JSON.stringify(await requested(202)) === '["bing"]','failure starts fallback');
   await page.getByText('这是切换标签后按需请求的译文。',{exact:true}).waitFor();
+  const kind = id => page.evaluate(id => window.__tylPreview.calls.find(c => c.command === 'translate_one' && c.args.request_id === id)?.args.kind,id);
+  check(await kind(200) === 'manual' && await kind(202) === 'automatic', 'dictionary fallback bypassed automatic cooldown');
   await present(203,'stacked');
   await event(203,'dict','invalid JSON');
   check((await requested(203)).length === 3,'malformed dictionary falls back in stacked mode');

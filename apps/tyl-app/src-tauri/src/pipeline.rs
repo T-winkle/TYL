@@ -3,11 +3,14 @@
 //! 时序关键点：弹窗显示不等翻译（翻译流式补上）；取词在工作线程执行，
 //! UI 线程只做窗口操作和事件推送。
 
+mod cache;
+
+pub(crate) use cache::clear as clear_cached_results;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -20,38 +23,90 @@ use crate::window_ctl;
 
 pub(crate) const TRANSLATE_EVENT: &str = "tyl://translate";
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RequestKind {
+    Automatic,
+    Manual,
+    Retry,
+}
+
 #[derive(Default)]
 struct EngineRequests {
     request_id: u64,
     translation_revision: u64,
     engines: HashSet<String>,
+    failed: HashSet<String>,
+    // Only built-in IDs and failure times survive the current selection.
+    failures: BTreeMap<String, (u8, Instant)>,
 }
 
+const COOLDOWN: Duration = Duration::from_secs(30);
+const COOLING_DOWN: &str = "cooldown";
+static REQUESTS: std::sync::LazyLock<Mutex<EngineRequests>> =
+    std::sync::LazyLock::new(|| Mutex::new(EngineRequests::default()));
+
 impl EngineRequests {
-    fn claim(&mut self, request_id: u64, translation_revision: u64, engine: &str) -> bool {
-        if request_id < self.request_id
-            || request_id == self.request_id && translation_revision < self.translation_revision
-        {
+    fn claim(&mut self, request_id: u64, revision: u64, engine: &str, kind: RequestKind) -> bool {
+        if kind == RequestKind::Retry {
+            return (request_id, revision) == (self.request_id, self.translation_revision)
+                && self.failed.remove(engine);
+        }
+        if (request_id, revision) < (self.request_id, self.translation_revision) {
             return false;
         }
-        if request_id > self.request_id || translation_revision > self.translation_revision {
+        if (request_id, revision) != (self.request_id, self.translation_revision) {
             self.request_id = request_id;
-            self.translation_revision = translation_revision;
+            self.translation_revision = revision;
             self.engines.clear();
+            self.failed.clear();
         }
         self.engines.insert(engine.into())
     }
+
+    fn cooling_down(&self, engine: &str, kind: RequestKind, now: Instant) -> bool {
+        kind == RequestKind::Automatic
+            && self
+                .failures
+                .get(engine)
+                .is_some_and(|&(count, last)| count >= 2 && now.duration_since(last) < COOLDOWN)
+    }
+
+    fn finish(
+        &mut self,
+        request_id: u64,
+        revision: u64,
+        engine: &str,
+        error: Option<&str>,
+        now: Instant,
+    ) {
+        if (request_id, revision) != (self.request_id, self.translation_revision) {
+            return;
+        }
+        let Some(error) = error else {
+            self.failures.remove(engine);
+            return;
+        };
+        self.failed.insert(engine.into());
+        if crate::settings::is_ai_id(engine)
+            || error == COOLING_DOWN
+            || error.starts_with("unsupported language pair")
+            || error == crate::settings::INVALID_PROXY
+        {
+            return;
+        }
+        let (count, last) = self.failures.entry(engine.into()).or_insert((0, now));
+        *count = if now.duration_since(*last) < COOLDOWN {
+            count.saturating_add(1)
+        } else {
+            1
+        };
+        *last = now;
+    }
 }
 
-// Eager translation, fallback and lazy tabs share ownership of each engine.
-// Retain only one capture's IDs, never source text or translation results.
-pub(crate) fn claim_engine(request_id: u64, translation_revision: u64, engine: &str) -> bool {
-    static REQUESTS: std::sync::LazyLock<Mutex<EngineRequests>> =
-        std::sync::LazyLock::new(|| Mutex::new(EngineRequests::default()));
-    REQUESTS
-        .lock()
-        .unwrap()
-        .claim(request_id, translation_revision, engine)
+pub(crate) fn reset_cooldowns() {
+    REQUESTS.lock().unwrap().failures.clear();
 }
 
 /// 推给前端的事件载荷（Popup.tsx 的 CapturedPayload 对应）。
@@ -150,6 +205,21 @@ impl Pipeline {
         *self.capture_settings.lock().unwrap() = None;
     }
 
+    pub(crate) fn local_dictionary_for(
+        &self,
+        request_id: u64,
+    ) -> Option<translate::local_dictionary::LocalDictionary> {
+        let capture = self.capture_settings.lock().unwrap();
+        let (id, settings) = capture.as_ref()?;
+        if *id != request_id
+            || self.revision() != request_id
+            || settings.dictionary.provider != crate::settings::DICTIONARY_LOCAL
+        {
+            return None;
+        }
+        settings.dictionary.local.clone()
+    }
+
     fn initial_engine(&self, cfg: &Settings) -> Option<String> {
         let remembered = self.last_engine_tab.lock().unwrap();
         pick_initial_engine(cfg, remembered.as_deref()).map(str::to_owned)
@@ -230,6 +300,17 @@ impl Pipeline {
     }
 }
 
+fn dictionary_query<'a>(text: &'a str, target: &str, cfg: &Settings) -> Option<&'a str> {
+    if !cfg.dictionary.enabled || target != "zh-CN" {
+        return None;
+    }
+    if cfg.dictionary.provider == crate::settings::DICTIONARY_LOCAL {
+        translate::local_dictionary::selected_word(text)
+    } else {
+        translate::dictionary::is_single_word(text).then_some(text)
+    }
+}
+
 /// 取词完成即触发翻译或词典（不等弹窗显示——网络往返与渲染并行）。
 /// 整句先请求主引擎，失败时按配置顺序自动降级；其他 tab 仍按需加载。
 /// 单词走词典卡片，LLM 保持流式。代际号防抖：旧任务事件被丢弃。
@@ -242,9 +323,6 @@ fn spawn_translation(
     cfg: Arc<Settings>,
     initial_engine: Option<String>,
 ) {
-    let is_word = cfg.dictionary.enabled
-        && direction.target == "zh-CN"
-        && translate::dictionary::is_single_word(&text);
     let guard = GenerationGuard {
         generation: Arc::clone(&pipeline.generation),
         request_id: gen,
@@ -259,20 +337,38 @@ fn spawn_translation(
             return;
         }
 
-        if is_word {
+        if let Some(query) = dictionary_query(&text, &guard.target_language, &cfg) {
             // 单词只请求词典；前端进入引擎视图或词典失败时按需请求译文。
             guard.emit(&app, "start", String::new(), "dict");
-            match rt.block_on(translate::dictionary::lookup(
-                &text,
-                &cfg.dictionary.provider,
-            )) {
-                Ok(entry) => {
-                    guard.emit(
-                        &app,
-                        "dict",
+            if cfg.dictionary.provider == crate::settings::DICTIONARY_LOCAL {
+                let result = cfg
+                    .dictionary
+                    .local
+                    .as_ref()
+                    .ok_or(())
+                    .and_then(|dictionary| translate::local_dictionary::lookup(query, dictionary));
+                let (phase, payload) = match result {
+                    Ok(Some(entry)) => (
+                        "local_dict",
                         serde_json::to_string(&entry).unwrap_or_default(),
-                        "dict",
-                    );
+                    ),
+                    Ok(None) => ("local_missing", String::new()),
+                    Err(()) => ("local_error", String::new()),
+                };
+                guard.emit(&app, phase, payload, "dict");
+                return;
+            }
+            let provider = &cfg.dictionary.provider;
+            let key = cache::key(&guard, &format!("dict:{provider}"), query);
+            if let Some(payload) = cache::get(key, RequestKind::Automatic) {
+                guard.emit(&app, "dict", payload, "dict");
+                return;
+            }
+            match rt.block_on(translate::dictionary::lookup(query, provider)) {
+                Ok(entry) => {
+                    let payload = serde_json::to_string(&entry).unwrap_or_default();
+                    cache::remember(&guard, key, &payload);
+                    guard.emit(&app, "dict", payload, "dict");
                 }
                 Err(_) => {
                     crate::logger::warn("[dict] 查询失败，转为按需引擎翻译");
@@ -338,8 +434,8 @@ fn pick_initial_engine<'a>(cfg: &'a Settings, remembered: Option<&str>) -> Optio
 }
 
 /// Tabs and on-demand stacks start one engine. Only tab mode is allowed to
-/// fall back automatically, and fallback never sends another AI model request.
-fn translate_for_mode(
+/// fall back automatically, and fallback skips user-configured AI profiles.
+pub(crate) fn translate_for_mode(
     app: &AppHandle,
     rt: &tokio::runtime::Handle,
     text: String,
@@ -362,6 +458,7 @@ fn translate_for_mode(
                     &guard,
                     &cfg.engines[index],
                     &text,
+                    RequestKind::Automatic,
                 ));
             });
         }
@@ -371,15 +468,22 @@ fn translate_for_mode(
     let Some(primary) = initial_engine else {
         return;
     };
-    if rt.block_on(translate_engine(app, &cfg, &guard, primary, &text)) != EngineResult::MayFallback
-        || cfg.result_display != RESULT_DISPLAY_TABS
-    {
+    let run = |engine: &str| {
+        rt.block_on(translate_engine(
+            app,
+            &cfg,
+            &guard,
+            engine,
+            &text,
+            RequestKind::Automatic,
+        ))
+    };
+    if run(primary) != EngineResult::MayFallback || cfg.result_display != RESULT_DISPLAY_TABS {
         return;
     }
     for engine in fallback_engine_ids(&cfg, primary) {
-        match rt.block_on(translate_engine(app, &cfg, &guard, engine, &text)) {
-            EngineResult::Finished => break,
-            EngineResult::MayFallback | EngineResult::Skipped => {}
+        if guard.is_stale() || run(engine) == EngineResult::Finished {
+            break;
         }
     }
 }
@@ -396,6 +500,7 @@ async fn run_engine(
     text: &str,
     source: &str,
     target: &str,
+    on_chunk: &mut (dyn FnMut(String) + Send),
 ) -> Result<String, String> {
     match engine {
         "bing" => translate::bing::translate(text, source, target).await,
@@ -404,7 +509,21 @@ async fn run_engine(
         "iciba" => translate::iciba::translate(text, source, target).await,
         "mymemory" => translate::mymemory::translate(text, source, target).await,
         "google" => translate::google::translate(text, source, target).await,
+        "bilibili" => translate::llm::translate_bilibili(text, source, target, on_chunk).await,
         _ => Err("unknown engine".into()),
+    }
+}
+
+async fn wait_for_builtin(
+    task: impl std::future::Future<Output = Result<String, String>>,
+    streamed: &AtomicBool,
+    limit: Duration,
+) -> Result<String, String> {
+    let mut task = std::pin::pin!(task);
+    match tokio::time::timeout(limit, &mut task).await {
+        Ok(result) => result,
+        Err(_) if streamed.load(Ordering::Relaxed) => task.await,
+        Err(_) => Err("timeout".into()),
     }
 }
 
@@ -423,50 +542,90 @@ pub(crate) async fn translate_engine(
     guard: &GenerationGuard,
     engine: &str,
     text: &str,
+    kind: RequestKind,
 ) -> EngineResult {
-    if guard.is_stale() || !claim_engine(guard.request_id, guard.translation_revision, engine) {
+    if guard.is_stale() {
         return EngineResult::Skipped;
     }
+    let cooling = {
+        let mut requests = REQUESTS.lock().unwrap();
+        if !requests.claim(guard.request_id, guard.translation_revision, engine, kind) {
+            return EngineResult::Skipped;
+        }
+        requests.cooling_down(engine, kind, Instant::now())
+    };
     let emit = |phase, text| guard.emit(app, phase, text, engine);
     if !emit("start", String::new()) {
         return EngineResult::Skipped;
     }
 
-    let mut streamed = false;
+    let key = cache::key(guard, engine, text);
+    if let Some(text) = cache::get(key, kind) {
+        return if emit("done", text) {
+            EngineResult::Finished
+        } else {
+            EngineResult::Skipped
+        };
+    }
+    let streamed = AtomicBool::new(false);
+    let mut on_chunk = |chunk| {
+        streamed.store(true, Ordering::Relaxed);
+        emit("chunk", chunk);
+    };
     let source = &guard.source_language;
     let target = &guard.target_language;
-    let result = if let Some(profile) = cfg.ai_model(engine) {
-        translate::llm::translate_stream(
-            &translate::llm::LlmConfig::from(&profile.config),
-            text,
-            source,
-            target,
-            &mut |chunk| {
-                streamed = true;
-                emit("chunk", chunk);
-            },
+    let result = if cooling {
+        Err(COOLING_DOWN.into())
+    } else if let Some(profile) = cfg.ai_model(engine) {
+        translate::api::translate(&profile.config, text, source, target, &mut on_chunk).await
+    } else {
+        // Bound the wait for a first result. Long selections may need multiple HTTP requests.
+        let limit = if text.chars().nth(500).is_some() {
+            12
+        } else {
+            5
+        };
+        wait_for_builtin(
+            run_engine(engine, text, source, target, &mut on_chunk),
+            &streamed,
+            Duration::from_secs(limit),
         )
         .await
-    } else {
-        run_engine(engine, text, source, target).await
-    };
+    }
+    .and_then(|text| {
+        if text.trim().is_empty() {
+            Err("empty".into())
+        } else {
+            Ok(text)
+        }
+    });
 
+    if guard.is_stale() {
+        return EngineResult::Skipped;
+    }
+    // Publish retry eligibility before the webview receives the error.
+    REQUESTS.lock().unwrap().finish(
+        guard.request_id,
+        guard.translation_revision,
+        engine,
+        result.as_ref().err().map(String::as_str),
+        Instant::now(),
+    );
     match result {
-        Ok(text) if !text.trim().is_empty() => {
+        Ok(text) => {
+            cache::remember(guard, key, &text);
             emit("done", text);
             EngineResult::Finished
         }
-        result => {
-            if let Err(ref error) = result {
-                if crate::settings::is_ai_id(engine) {
-                    // The AI transport returns sanitized errors, not server bodies or URLs.
-                    crate::logger::warn(&format!("[translate/ai] {engine} {error}"));
-                } else {
-                    crate::logger::warn(&format!("[translate] {engine} 失败（省略服务原始响应）"));
-                }
+        Err(error) => {
+            if crate::settings::is_ai_id(engine) {
+                crate::logger::warn(&format!("[translate/ai] {engine} {error}"));
+            } else if !cooling {
+                crate::logger::warn(&format!("[translate] {engine} 失败（省略服务原始响应）"));
             }
-            emit("error", result.err().unwrap_or_else(|| "empty".into()));
-            if streamed {
+            let stop = streamed.load(Ordering::Relaxed) || error == crate::settings::INVALID_PROXY;
+            emit("error", error);
+            if stop {
                 EngineResult::Finished
             } else {
                 EngineResult::MayFallback
@@ -513,6 +672,9 @@ fn run_capture_and_show(
     };
     // 1. 锚点（在取词前快照；DPI 感知在启动时已声明）
     let mut anchor = crate::platform_capture::capture_anchor();
+    if cfg.excludes_selection(anchor.target_exe.as_deref()) {
+        return Ok(());
+    }
     if let Some(point) = selection {
         anchor.cursor = Some(Point {
             x: point.x,
@@ -571,6 +733,19 @@ fn run_capture_and_show(
         return Err("popup window not found".into());
     };
 
+    #[cfg(target_os = "macos")]
+    if selection.is_some() {
+        let denied = matches!(
+            &outcome,
+            CaptureOutcome::Failed(tyl_core::capture::CaptureError::PermissionDenied)
+        );
+        if !crate::macos::needs_permission_notice(denied)
+            && matches!(&outcome, CaptureOutcome::Failed(_))
+        {
+            return Ok(());
+        }
+    }
+
     match outcome {
         CaptureOutcome::Primary(t) | CaptureOutcome::Fallback(t) => {
             #[cfg(target_os = "macos")]
@@ -588,9 +763,7 @@ fn run_capture_and_show(
                 return Ok(());
             }
             let direction = translate::resolve_direction(&text, &cfg.language_routing);
-            let use_dictionary = cfg.dictionary.enabled
-                && direction.target == "zh-CN"
-                && translate::dictionary::is_single_word(&text);
+            let use_dictionary = dictionary_query(&text, &direction.target, &cfg).is_some();
             #[cfg(target_os = "windows")]
             let can_replace = {
                 let allowed = crate::desktop_actions::can_offer_replacement(
@@ -658,7 +831,7 @@ fn run_capture_and_show(
                 color_scheme: cfg.color_scheme.clone(),
                 language: cfg.language.clone(),
                 show_source: cfg.show_source,
-                is_word: translate::dictionary::is_single_word(&text),
+                is_word: use_dictionary || translate::dictionary::is_single_word(&text),
                 dictionary: use_dictionary,
                 can_replace,
                 replace_requires_verification: can_replace && t.editable.is_none(),
@@ -691,6 +864,7 @@ fn run_capture_and_show(
             crate::logger::log_str(&format!("[gen {gen}] 事件已推送，窗口已显示"));
             Ok(())
         }
+        #[cfg(not(target_os = "macos"))]
         CaptureOutcome::Failed(_) if selection.is_some() => Ok(()),
         CaptureOutcome::Failed(e) => {
             crate::logger::warn(&format!("[gen {gen}] 取词失败: {e}"));
@@ -702,7 +876,7 @@ fn run_capture_and_show(
                     theme: &'a str,
                     color_scheme: &'a str,
                 }
-                position_popup(&window, None, anchor.cursor, 180, gen)?;
+                position_popup(&window, None, anchor.cursor, 236, gen)?;
                 crate::webview_memory::prepare_capture(&window)?;
                 window
                     .emit(
@@ -777,9 +951,7 @@ pub(crate) fn benchmark_present(
     let gen = pipeline.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let cfg = Arc::new(crate::settings::current());
     let direction = translate::resolve_direction(text, &cfg.language_routing);
-    let use_dictionary = cfg.dictionary.enabled
-        && direction.target == "zh-CN"
-        && translate::dictionary::is_single_word(text);
+    let use_dictionary = dictionary_query(text, &direction.target, &cfg).is_some();
     let _ = window.set_size(tauri::LogicalSize::new(560.0, 260.0));
     let _ = window.center();
     crate::logger::log_str(&format!("[memory-bench] present id={gen}"));
@@ -812,7 +984,7 @@ pub(crate) fn benchmark_present(
             color_scheme: cfg.color_scheme.clone(),
             language: cfg.language.clone(),
             show_source: cfg.show_source,
-            is_word: translate::dictionary::is_single_word(text),
+            is_word: use_dictionary || translate::dictionary::is_single_word(text),
             dictionary: use_dictionary,
             can_replace: false,
             replace_requires_verification: false,
@@ -839,17 +1011,117 @@ mod tests {
     #[test]
     fn eager_lazy_and_fallback_claim_an_engine_only_once_per_capture() {
         let mut requests = super::EngineRequests::default();
-        assert!(requests.claim(10, 0, "bing"));
-        assert!(!requests.claim(10, 0, "bing"));
-        assert!(requests.claim(10, 0, "llm:model-a"));
-        assert!(requests.claim(10, 0, "llm:model-b"));
-        assert!(!requests.claim(10, 0, "llm:model-a"));
-        assert!(requests.claim(10, 1, "bing"));
-        assert!(!requests.claim(10, 0, "youdao"));
-        assert!(requests.claim(11, 0, "llm:model-a"));
+        assert!(requests.claim(10, 0, "bing", RequestKind::Automatic));
+        assert!(!requests.claim(10, 0, "bing", RequestKind::Automatic));
+        assert!(requests.claim(10, 0, "llm:model-a", RequestKind::Automatic));
+        assert!(requests.claim(10, 0, "llm:model-b", RequestKind::Automatic));
+        assert!(!requests.claim(10, 0, "llm:model-a", RequestKind::Automatic));
+        assert!(requests.claim(10, 1, "bing", RequestKind::Automatic));
+        assert!(!requests.claim(10, 0, "youdao", RequestKind::Automatic));
+        assert!(requests.claim(11, 0, "llm:model-a", RequestKind::Automatic));
         assert_eq!(requests.engines.len(), 1);
     }
     use super::*;
+
+    #[test]
+    fn a_stalled_builtin_times_out_but_an_active_stream_can_finish() {
+        crate::runtime::handle().block_on(async {
+            let streamed = AtomicBool::new(false);
+            let timeout = wait_for_builtin(std::future::pending(), &streamed, Duration::ZERO).await;
+            assert_eq!(timeout, Err("timeout".into()));
+            let stream = async {
+                streamed.store(true, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok("complete".into())
+            };
+            assert_eq!(
+                wait_for_builtin(stream, &streamed, Duration::ZERO).await,
+                Ok("complete".into())
+            );
+        });
+    }
+
+    #[test]
+    fn retry_only_reopens_the_failed_engine_in_the_current_revision() {
+        use RequestKind::*;
+        let mut requests = EngineRequests::default();
+        let now = Instant::now();
+        assert!(!requests.claim(10, 0, "bing", Retry));
+        assert!(requests.claim(10, 0, "bing", Automatic));
+        assert!(requests.claim(10, 0, "llm:a", Manual));
+        assert!(!requests.claim(10, 0, "llm:a", Retry));
+        requests.finish(10, 0, "llm:a", Some("failed"), now);
+        assert!(!requests.claim(10, 0, "llm:a", Automatic));
+        assert!(!requests.claim(10, 0, "llm:a", Manual));
+        assert!(requests.claim(10, 0, "llm:a", Retry));
+        assert!(!requests.claim(10, 0, "llm:a", Retry));
+        requests.finish(10, 0, "llm:a", Some("failed"), now);
+        assert!(!requests.cooling_down("llm:a", Automatic, now));
+        assert!(!requests.claim(10, 0, "bing", Retry));
+        assert!(requests.claim(10, 1, "llm:a", Automatic));
+        requests.finish(10, 0, "llm:a", Some("stale"), now);
+        assert!(!requests.claim(10, 1, "llm:a", Retry));
+        assert!(!requests.claim(10, 0, "llm:a", Retry));
+    }
+
+    #[test]
+    fn cooldown_skips_only_automatic_attempts_and_expires_without_being_extended() {
+        use RequestKind::*;
+        let mut requests = EngineRequests::default();
+        let now = Instant::now();
+        for id in 1..=2 {
+            assert!(requests.claim(id, 0, "bing", Automatic));
+            assert!(!requests.cooling_down("bing", Automatic, now));
+            requests.finish(id, 0, "bing", Some("timeout"), now);
+            requests.finish(
+                id,
+                0,
+                "youdao",
+                Some("unsupported language pair: test"),
+                now,
+            );
+        }
+        assert!(requests.cooling_down("bing", Automatic, now));
+        assert!(!requests.cooling_down("youdao", Automatic, now));
+        assert!(!requests.cooling_down("bing", Manual, now));
+        assert!(!requests.cooling_down("bing", Retry, now));
+        requests.finish(
+            2,
+            0,
+            "bing",
+            Some(COOLING_DOWN),
+            now + Duration::from_secs(4),
+        );
+        assert!(!requests.cooling_down("bing", Automatic, now + COOLDOWN));
+        requests.finish(2, 0, "bing", None, now);
+        assert!(!requests.cooling_down("bing", Automatic, now));
+    }
+
+    #[test]
+    fn expanded_word_selection_is_only_used_for_local_dictionary_lookup() {
+        let mut cfg = Settings::default();
+        assert_eq!(dictionary_query("garden", "zh-CN", &cfg), Some("garden"));
+        for text in ["I", "don't", "well-known", "(garden.)"] {
+            assert_eq!(dictionary_query(text, "zh-CN", &cfg), None, "{text}");
+        }
+
+        cfg.dictionary.provider = crate::settings::DICTIONARY_LOCAL.into();
+        for (text, word) in [
+            ("I", "I"),
+            ("don’t", "don’t"),
+            ("(garden.)", "garden"),
+            ("well-known", "well-known"),
+        ] {
+            let direction = translate::resolve_direction(text, &cfg.language_routing);
+            assert_eq!(dictionary_query(text, &direction.target, &cfg), Some(word));
+        }
+        for text in ["two words", "word@email.test", "word2", "a--b", "！"] {
+            assert_eq!(dictionary_query(text, "zh-CN", &cfg), None, "{text}");
+        }
+        assert_eq!(dictionary_query("garden", "en", &cfg), None);
+        cfg.dictionary.enabled = false;
+        assert_eq!(dictionary_query("garden", "zh-CN", &cfg), None);
+    }
 
     #[test]
     fn remembered_tab_only_changes_the_first_request_when_enabled_and_available() {
@@ -867,7 +1139,7 @@ mod tests {
     #[test]
     fn fallback_engines_preserve_enabled_order_and_skip_llm() {
         let cfg = crate::settings::Settings {
-            engines: ["llm:a", "iciba", "llm:b", "bing", "youdao"]
+            engines: ["llm:a", "iciba", "llm:b", "bing", "bilibili", "youdao"]
                 .map(String::from)
                 .to_vec(),
             ..Default::default()
@@ -875,8 +1147,60 @@ mod tests {
 
         assert_eq!(
             fallback_engine_ids(&cfg, "bing").collect::<Vec<_>>(),
-            vec!["iciba", "youdao"]
+            vec!["iciba", "bilibili", "youdao"]
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "Opt-in: sends fixed public fixtures to Bilibili"]
+    async fn live_bilibili_stream() {
+        let cfg = crate::settings::settings_from_json(r#"{"engines":["bilibili"]}"#);
+        assert_eq!(cfg.engines, ["bilibili"]);
+        for (text, source, target) in [
+            ("Good morning.", "auto", "zh-CN"),
+            ("海边有一座灯塔。", "zh-CN", "en"),
+        ] {
+            let mut streamed = String::new();
+            let result = run_engine(&cfg.engines[0], text, source, target, &mut |chunk| {
+                streamed.push_str(&chunk);
+            })
+            .await
+            .unwrap();
+            assert!(!result.trim().is_empty());
+            assert_eq!(result, streamed);
+        }
+    }
+
+    #[test]
+    fn cached_results_are_isolated_by_input_service_direction_and_settings() {
+        let mut guard = GenerationGuard {
+            generation: Arc::new(AtomicU64::new(7)),
+            request_id: 7,
+            translation_revision: 0,
+            source_language: "auto".into(),
+            target_language: "zh-CN".into(),
+        };
+        let key = cache::key(&guard, "bing", "Garden");
+        cache::remember(&guard, key, "花园");
+        assert_eq!(
+            cache::get(key, RequestKind::Automatic).as_deref(),
+            Some("花园")
+        );
+        assert_ne!(key, cache::key(&guard, "dict:bing", "Garden"));
+        assert_ne!(key, cache::key(&guard, "bing", "garden"));
+        assert_ne!(
+            cache::key(&guard, "llm:a", "Garden"),
+            cache::key(&guard, "llm:b", "Garden")
+        );
+        guard.source_language = "en".into();
+        assert_ne!(key, cache::key(&guard, "bing", "Garden"));
+        guard.source_language = "auto".into();
+        guard.target_language = "ja".into();
+        assert_ne!(key, cache::key(&guard, "bing", "Garden"));
+        guard.generation.store(8, Ordering::SeqCst);
+        clear_cached_results();
+        cache::remember(&guard, key, "stale");
+        assert_eq!(cache::get(key, RequestKind::Manual), None);
     }
 
     #[test]

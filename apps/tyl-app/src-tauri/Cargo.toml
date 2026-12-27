@@ -17,30 +17,47 @@ serde_json = { workspace = true }
 reqwest = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
+uuid = { version = "1", features = ["v4"] }
 rustls = { workspace = true }
 rustls-platform-verifier = { workspace = true }
 tokio = { workspace = true }
 futures-util = { workspace = true }
 whatlang = { workspace = true }
+mdictlib = { version = "0.2.8", features = ["lzo"] }
+dom_query = { version = "0.27", default-features = false }
+percent-encoding = "2"
 tauri = { version = "2.11", features = ["tray-icon", "image-png"] }
 tauri-plugin-global-shortcut = "2.3"
 tauri-plugin-autostart = "2.5"
 tauri-plugin-single-instance = "2.4"
 
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+rfd = { version = "0.18", default-features = false }
+
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { workspace = true, features = ["Win32_System_LibraryLoader", "Win32_UI_Shell"] }
+windows = { workspace = true, features = ["Win32_Security_Credentials", "Win32_System_LibraryLoader", "Win32_UI_Shell"] }
 webview2-com = "0.38.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
 block2 = "0.6"
 core-foundation = "0.10"
 objc2 = "0.6"
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGEvent"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSPasteboard", "NSEvent", "NSWindow", "NSWorkspace", "NSRunningApplication", "libc", "block2", "objc2-core-graphics"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "NSPasteboard", "NSEvent", "NSWindow", "NSWorkspace", "NSRunningApplication",
+    "NSPanel", "NSGraphics", "NSScreen", "NSView", "NSControl", "NSResponder", "NSCursor",
+    "NSImage", "NSImageView", "NSCell", "NSText", "NSTextField", "NSFont", "NSColor",
+    "NSDragging", "NSDraggingItem", "NSDraggingSession", "libc", "block2", "objc2-core-graphics",
+    "objc2-core-foundation",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSArray", "NSBundle", "NSURL", "NSTimer", "NSDate", "block2"] }
 tempfile = "3"
 # The popup is transparent on both platforms. Only the macOS WebView needs this feature.
 tauri = { version = "2.11", features = ["macos-private-api"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [features]
 # 生产构建走 custom protocol（资源内嵌），dev 走 vite server

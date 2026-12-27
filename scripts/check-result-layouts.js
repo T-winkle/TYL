@@ -54,8 +54,11 @@ async (page) => {
   check(await remember.isChecked() && await button('按需请求').count() === 0, 'mode settings are not independent');
   await vertical.click();
   check(await button('按需请求').getAttribute('aria-pressed') === 'true', 'switching modes lost the vertical option');
+  await button('+ 哔哩翻译').click();
+  await page.getByRole('switch', {name:'启用: 哔哩翻译', exact:true}).waitFor();
   await button('保存更改').click();
   const [saved] = await calls('save_settings');
+  check(hasEngines(saved?.settings.engines, ['bing','youdao','bilibili']), 'Bilibili should append as a built-in engine');
   check(saved?.settings.result_display === 'stacked' && saved.settings.remember_last_engine === true
     && saved.settings.stacked_request === 'on_demand', 'display preferences did not save together');
 
@@ -63,6 +66,9 @@ async (page) => {
   await open('case=short&rememberLast=true&compareAi=true&allEngines=true');
   await tab('必应').waitFor();
   check(await tab('必应').getAttribute('aria-selected') === 'true', 'first capture did not start on the primary engine');
+  await tab('哔哩翻译').click();
+  await page.getByText('这是切换标签后按需请求的译文。').waitFor();
+  check(hasEngines((await calls('translate_one')).map(call => call.engine), ['bilibili']), 'Bilibili tab did not request its own engine');
   await tab('润色模型').click();
   await page.getByText('润色模型：用自然的中文表达原意。').waitFor();
   await close();
@@ -111,5 +117,28 @@ async (page) => {
   await open('case=stacked&compareAi=true');
   await card('llm:fixture-b').locator('.result-body').waitFor();
   check(await openCards() === 4 && (await eager()).length === 4, 'parallel mode no longer requests and opens every engine');
-  return {passed:['nav-order-and-footer','capture-page','about-links','independent-saved-options','remembered-and-visible-tab','dictionary-first','fallback-if-disabled','on-demand-single-card','cached-reopen','copy-current','on-demand-language-change','parallel-stack']};
+  await open('case=error');
+  await button('重新翻译').click();
+  await page.getByText('这是切换标签后按需请求的译文。').waitFor();
+  const retried = await calls('translate_one');
+  check(retried.length === 1 && retried[0].engine === 'bing' && retried[0].kind === 'retry', 'tab retry did not target the failed engine');
+
+  await open('case=stacked&compareAi=true');
+  await card('llm:fixture-b').locator('.result-text').waitFor();
+  await page.evaluate(async () => {
+    const emit = window.__tylPreview.emit;
+    await emit('tyl://captured', {request_id:201, text:'Example', engines:['bing','llm:a'], source:{kind:'uia'},
+      translation_revision:0, result_display:'stacked', stacked_request:'parallel',language:'zh-CN',theme:'light'});
+    const send = (service, phase, text) => emit('tyl://translate',{request_id:201,translation_revision:0,service,phase,text});
+    await send('bing','done','保留此译文');
+    await send('llm:a','chunk','部分译文');
+    await send('llm:a','error','timeout');
+  });
+  await card('llm:a').getByText('部分译文').waitFor();
+  await button('重新翻译').click();
+  await card('llm:a').getByText('这是切换标签后按需请求的译文。').waitFor();
+  const stack = await calls('translate_one');
+  check(stack.length === 1 && stack[0].kind === 'retry' && stack[0].engine === 'llm:a' &&
+    await card('bing').getByText('保留此译文').isVisible(), 'retry reset another result or requested another engine');
+  return {passed:['retry-only-failed','partial-retry','nav-order-and-footer','capture-page','about-links','independent-saved-options','remembered-and-visible-tab','dictionary-first','fallback-if-disabled','on-demand-single-card','cached-reopen','copy-current','on-demand-language-change','parallel-stack']};
 }

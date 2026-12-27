@@ -19,7 +19,7 @@ async (page) => {
   await page.emulateMedia({reducedMotion:'no-preference'});
   check(await button('AI 引擎').count() === 0, 'duplicate AI navigation is still present');
   await button('翻译').click();
-  const add = button('添加 AI 引擎');
+  const add = button('添加引擎');
   const tooltip = page.locator('.add-ai-engine-tooltip');
   await page.mouse.move(2, 2);
   await add.scrollIntoViewIfNeeded();
@@ -38,7 +38,7 @@ async (page) => {
   await add.hover();
   await tooltip.waitFor({state:'visible'});
   const hovered = await buttonState();
-  check(await tooltip.isVisible() && (await tooltip.textContent()) === '添加 AI 引擎', 'hover did not show the tooltip');
+  check(await tooltip.isVisible() && (await tooltip.textContent()) === '添加引擎', 'hover did not show the tooltip');
   check(closeEnough(hovered.width, resting.width), 'hover expanded the button');
   check(closeEnough(hovered.right, resting.right) && closeEnough(hovered.iconX, resting.iconX) && closeEnough(hovered.listOffset, resting.listOffset), 'hover moved the icon or surrounding layout');
   await page.mouse.move(2, 2);
@@ -50,6 +50,8 @@ async (page) => {
   check(await tooltip.isVisible(), 'keyboard focus did not show the tooltip');
   await page.keyboard.press('Enter');
   await dialog.waitFor();
+  const options = await input('服务类型').locator('option').evaluateAll(items => items.map(item => item.value));
+  check(options.join(',') === 'openai,deepl,tokenhub,baidu,youdao', 'unexpected translation providers');
   const footer = await dialog.locator('.model-footer').boundingBox();
   check(footer.y + footer.height <= 420, 'model footer clipped in a short window');
   const body = await dialog.locator('.model-body').evaluate(el => ({ scroll: el.scrollHeight, viewport: el.clientHeight }));
@@ -70,7 +72,7 @@ async (page) => {
   check((await payloads('save_settings')).length === 0, 'model save submitted the global settings');
   check((await payloads('test_llm')).length === 0, 'model save tested a paid endpoint');
   await page.getByRole('button', {name:/纵向列表/}).click();
-  await button('添加 AI 引擎').click();
+  await button('添加引擎').click();
   await input('显示名称').fill('润色模型');
   await input('模型 ID').fill('shared-model');
   await input('Base URL').fill('https://example.invalid/v2');
@@ -131,6 +133,47 @@ async (page) => {
   await dialog.waitFor({state:'hidden'});
   check(await globalSave.isDisabled(), 'deleting a disabled model dirtied global settings');
 
+  for (const [provider, label, appId, secret] of [
+    ['deepl', 'DeepL', null, 'API Key'],
+    ['tokenhub', '腾讯云翻译', null, 'API Key'],
+    ['baidu', '百度翻译', 'APP ID', '密钥'],
+    ['youdao', '有道智云', '应用 ID', '应用密钥'],
+  ]) {
+    await add.click();
+    await input('API Key').fill('unused-key');
+    await button('显示 API Key').click();
+    await input('服务类型').selectOption(provider);
+    check(await input('Base URL').count() === 0 && await input('模型 ID').count() === 0, 'unexpected AI fields');
+    check(await input(secret).inputValue() === '' && await input(secret).getAttribute('type') === 'password', 'leaked key on provider change');
+    await button('测试连接').click();
+    check(await input(secret).getAttribute('aria-invalid') === 'true', 'empty secret accepted');
+    if (appId) {
+      check(await input(appId).getAttribute('aria-invalid') === 'true', 'empty app ID accepted');
+      await input(appId).fill('fixture-id');
+    }
+    const region = provider === 'tokenhub' ? 'ap-singapore' : undefined;
+    if (region) await dialog.locator('select').last().selectOption(region);
+    await input(secret).fill('fixture-' + provider);
+    await button('测试连接').click();
+    await dialog.locator('.connection-result').filter({hasText:'连接成功'}).waitFor();
+    const config = (await payloads('test_llm')).at(-1).config;
+    check(config.provider === provider && config.api_key === 'fixture-' + provider && !config.base_url, 'wrong test credentials');
+    check(!appId || config.app_id === 'fixture-id', 'missing app ID');
+    check(config.region === region, 'wrong provider region');
+    await saveModel();
+    check(await enabled(label).isChecked(), 'provider not enabled');
+    await edit(label);
+    if (region) check(await dialog.locator('select').inputValue() === region, 'region changed on edit');
+    check(await input(secret).inputValue() === '' && await input('服务类型').count() === 0, 'stored credential exposed or provider editable');
+    await button('测试连接').click();
+    await dialog.locator('.connection-result').filter({hasText:'连接成功'}).waitFor();
+    check((await payloads('test_llm')).at(-1).config.credential_id, 'missing credential reference');
+    await button('取消').click();
+    await remove(label).click();
+    await button('确认删除').click();
+    await dialog.waitFor({state:'hidden'});
+  }
+
   await page.goto(new URL('/preview.html?case=short&compareAi=true', base).href);
   const tab = name => page.getByRole('tab', {name, exact:true});
   const result = page.getByRole('tabpanel').locator('.result-text');
@@ -149,5 +192,5 @@ async (page) => {
     await card.locator('.result-text').filter({hasText:text}).waitFor();
     check((await card.locator('.engine-name').textContent()) === name, 'stacked result label was incorrect');
   }
-  return {passed:['one-entry','fixed-size-hover','hover-tooltip','keyboard-tooltip','short-dialog','local-validation','auto-enable','no-extra-save','separate-saves','per-model-auth-and-test','distinct-IDs','reorder','cancel','delete-icon','last-engine-protection','lazy-tabs','stacked-comparison']};
+  return {passed:['one-entry','fixed-size-hover','hover-tooltip','keyboard-tooltip','short-dialog','local-validation','auto-enable','no-extra-save','separate-saves','per-model-auth-and-test','distinct-IDs','reorder','cancel','delete-icon','last-engine-protection','lazy-tabs','stacked-comparison','official-providers']};
 }

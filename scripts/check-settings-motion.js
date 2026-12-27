@@ -79,7 +79,7 @@ async (page) => {
   await button('深色').click();
   await button('翻译').click();
   const translation = await measurePage();
-  const add = button('添加 AI 引擎');
+  const add = button('添加引擎');
   await add.scrollIntoViewIfNeeded();
   await page.mouse.move(2, 2);
   const spark = add.locator('.add-ai-spark');

@@ -6,12 +6,14 @@ import {
   For,
   Show,
   createEffect,
+  type JSX,
 } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { Icon } from "../shared/Icon";
 import { Logo } from "../shared/Logo";
+import { MacAccessibilityHelp } from "../shared/MacAccessibilityHelp";
 import { applyTheme, type ColorScheme, type Theme } from "../shared/theme";
 import { installContextMenuGuard } from "../shared/contextMenu";
 import { isMac } from "../shared/platform";
@@ -69,7 +71,14 @@ interface DictEntry {
   phonetic_uk: string | null;
   senses: { pos: string; definitions: string[] }[];
   exam_types?: string[];
+  local?: {
+    title: string;
+    selected_form?: string;
+    examples: string[];
+    recordings: { accent: "uk" | "us" | "local"; key: string }[];
+  };
 }
+type RequestKind = "automatic" | "manual" | "retry";
 interface EngineState {
   service: string;
   status: "loading" | "streaming" | "done" | "error";
@@ -83,6 +92,7 @@ function builtinEngineLabel(id: string) {
     yandex: "Yandex",
     iciba: tr("金山", "Kingsoft"),
     mymemory: "MyMemory",
+    bilibili: tr("哔哩翻译", "Bilibili"),
     google: "Google",
     llm: "AI",
   }[id] ?? (id.startsWith("llm:") ? "AI" : id);
@@ -94,6 +104,8 @@ export function Popup() {
   const [active, setActive] = createSignal("");
   const [dict, setDict] = createSignal<DictEntry | null>(null);
   const [dictPending, setDictPending] = createSignal(false);
+  const [localDictionaryProblem, setLocalDictionaryProblem] = createSignal<"missing" | "error">();
+  const [localAudioFailed, setLocalAudioFailed] = createSignal(false);
   const [wordTranslations, setWordTranslations] = createSignal(false);
   const [sourceExpanded, setSourceExpanded] = createSignal(false);
   const [collapsed, setCollapsed] = createSignal<Set<string>>(new Set());
@@ -139,7 +151,8 @@ export function Popup() {
   const displayedSourceLanguage = () =>
     sourceLanguage() === "auto" ? detectedSourceLanguage() : sourceLanguage();
   const current = () => engines().find((e) => e.service === active());
-  const dictionaryView = () => (dictPending() || Boolean(dict())) && !wordTranslations();
+  const hasDictionaryView = () => dictPending() || Boolean(dict() || localDictionaryProblem());
+  const dictionaryView = () => hasDictionaryView() && !wordTranslations();
   const stacked = () =>
     !dictionaryView() && captured()?.result_display === "stacked";
   const onDemandStack = () =>
@@ -214,7 +227,7 @@ export function Popup() {
       setBusy(false);
     }
   };
-  const pronounce = async (accent: "uk" | "us") => {
+  const pronounce = async (accent: "uk" | "us" | "local", recording?: string) => {
     if (speaking() === accent) {
       stopAudio();
       return;
@@ -228,18 +241,19 @@ export function Popup() {
     audioTimer = window.setTimeout(() => {
       if (token === audioToken) {
         stopAudio();
+        if (recording) setLocalAudioFailed(true);
         feedback(tr("发音加载超时，请重试", "Pronunciation timed out. Try again."), true);
       }
     }, 12000);
     try {
-      const key = `${word}:${accent}`;
+      const request_id = captured()?.request_id;
+      const key = recording ? `local:${request_id}:${recording}` : `${word}:${accent}`;
       let blob = audioCache.get(key);
       if (!blob) {
-        const bytes = await invoke<number[]>("pronunciation_audio", {
-          word,
-          accent,
-        });
-        blob = new Blob([new Uint8Array(bytes)], { type: "audio/mpeg" });
+        const result = recording
+          ? await invoke<{ bytes: number[]; mime: string }>("local_pronunciation_audio", { request_id, key: recording })
+          : { bytes: await invoke<number[]>("pronunciation_audio", { word, accent }), mime: "audio/mpeg" };
+        blob = new Blob([new Uint8Array(result.bytes)], { type: result.mime });
         if (audioCache.size >= 24)
           audioCache.delete(audioCache.keys().next().value!);
         audioCache.set(key, blob);
@@ -252,6 +266,7 @@ export function Popup() {
       };
       audio.onerror = () => {
         if (token === audioToken) {
+          if (recording) setLocalAudioFailed(true);
           stopAudio();
           feedback(tr("发音播放失败，请重试", "Could not play pronunciation. Try again."), true);
         }
@@ -268,6 +283,7 @@ export function Popup() {
       }).catch(() => {});
     } catch (e) {
       if (token === audioToken) {
+        if (recording) setLocalAudioFailed(true);
         stopAudio();
         feedback(localizedError(e, "Could not load this pronunciation"), true);
       }
@@ -275,12 +291,21 @@ export function Popup() {
   };
   const applyEvent = (p: TranslatePayload) => {
     if (p.translation_revision !== translationRevision()) return;
-    if (p.phase === "dict") {
+    if (p.service === "dict" && (p.phase === "local_missing" || p.phase === "local_error")) {
+      setLocalDictionaryProblem(p.phase === "local_missing" ? "missing" : "error");
+      setDictPending(false);
+      return;
+    }
+    if (p.phase === "dict" || p.phase === "local_dict") {
       try {
         setDict(JSON.parse(p.text));
       } catch {
-        feedback(tr("词典暂不可用，正在加载引擎译文", "Dictionary unavailable. Loading an engine translation."), true);
-        showWordTranslations();
+        if (p.phase === "local_dict") {
+          setLocalDictionaryProblem("error");
+        } else {
+          feedback(tr("词典暂不可用，正在加载引擎译文", "Dictionary unavailable. Loading an engine translation."), true);
+          showWordTranslations("automatic");
+        }
       }
       setDictPending(false);
       return;
@@ -288,7 +313,7 @@ export function Popup() {
     if (p.service === "dict") {
       if (p.phase === "error") {
         setDictPending(false);
-        showWordTranslations();
+        showWordTranslations("automatic");
       }
       return;
     }
@@ -356,6 +381,8 @@ export function Popup() {
     setActive(payload.initial_engine && payload.engines.includes(payload.initial_engine)
       ? payload.initial_engine : payload.engines[0] ?? "");
     setDict(null);
+    setLocalDictionaryProblem(undefined);
+    setLocalAudioFailed(false);
     setDictPending(payload.is_word && payload.dictionary !== false);
     setWordTranslations(false);
     setSourceExpanded(false);
@@ -383,11 +410,15 @@ export function Popup() {
     source: SourceLanguage,
     target: TranslationLanguage,
     revision: number,
+    kind: RequestKind = "manual",
   ) => {
     const payload = captured();
     if (!payload || !payload.engines.includes(service)) return;
-    setEngines((prev) => [...prev, { service, status: "loading", text: "" }]);
+    const existing = engines().find(e => e.service === service);
+    if (kind === "retry" ? existing?.status !== "error" : !!existing) return;
+    setEngines((prev) => [...prev.filter(e => e.service !== service), { service, status: "loading", text: "" }]);
     void invoke("translate_one", {
+      kind,
       text: payload.text,
       engine: service,
       request_id: payload.request_id,
@@ -404,10 +435,8 @@ export function Popup() {
       }),
     );
   };
-  const ensureEngine = (service: string) => {
-    if (engines().some((e) => e.service === service)) return;
-    requestEngine(service, sourceLanguage(), targetLanguage(), translationRevision());
-  };
+  const requestCurrent = (service: string, kind: RequestKind) =>
+    requestEngine(service, sourceLanguage(), targetLanguage(), translationRevision(), kind);
   const retranslate = (source: SourceLanguage, target: TranslationLanguage) => {
     if (source === target) return;
     const nextRevision = translationRevision() + 1;
@@ -417,6 +446,7 @@ export function Popup() {
     setTranslationRevision(nextRevision);
     setDirectionOpen(false);
     setDict(null);
+    setLocalDictionaryProblem(undefined);
     setDictPending(false);
     setWordTranslations(true);
     setEngines([]);
@@ -438,8 +468,11 @@ export function Popup() {
   };
   const switchEngine = (service: string) => {
     setActive(service);
-    ensureEngine(service);
+    requestCurrent(service, current()?.error === "cooldown" ? "retry" : "manual");
   };
+  const alternateEngine = () =>
+    engineIds().find(id => id !== active() && engines().some(e => e.service === id && e.status === "done")) ??
+    engineIds().find(id => id !== active() && !engines().some(e => e.service === id && e.status === "error"));
   const scrollEngineTabs = (event: WheelEvent) => {
     const tabs = engineTabsEl;
     if (!tabs || tabs.scrollWidth <= tabs.clientWidth) return;
@@ -450,13 +483,15 @@ export function Popup() {
     event.preventDefault();
     tabs.scrollBy({ left: delta, behavior: "smooth" });
   };
-  const showWordTranslations = () => {
+  const showWordTranslations = (kind: "automatic" | "manual") => {
     setWordTranslations(true);
     if (parallelStack()) {
-      engineIds().forEach(ensureEngine);
+      engineIds().forEach(id => requestCurrent(id, kind));
     } else {
       const service = active() || engineIds()[0];
-      if (service) switchEngine(service);
+      if (!service) return;
+      setActive(service);
+      requestCurrent(service, kind);
     }
   };
   const toggleResult = (service: string) => {
@@ -641,13 +676,7 @@ export function Popup() {
             </button>
           </header>
           <div class="capture-permission">
-            <p>{tr("允许 TYL 使用辅助功能读取选区，然后再次按划词快捷键。", "Allow TYL to read selected text using Accessibility, then press your shortcut again.")}</p>
-            <button type="button" onClick={() => {
-              void invoke("open_accessibility_settings").catch((error) =>
-                feedback(localizedError(error, "Could not open Accessibility settings"), true));
-            }}>
-              {tr("打开辅助功能设置", "Open Accessibility Settings")}
-            </button>
+            <MacAccessibilityHelp onError={(message) => feedback(message, true)} />
             <Show when={notice()}><span role="alert">{notice()}</span></Show>
           </div>
         </div>
@@ -790,7 +819,7 @@ export function Popup() {
             </div>
           </section>
         </Show>
-        <Show when={dict() || dictPending()}>
+        <Show when={hasDictionaryView()}>
           <div class="word-bar">
             <div class="word-nav" role="tablist" aria-label={tr("单词查询结果", "Word lookup results")}>
               <button
@@ -805,7 +834,7 @@ export function Popup() {
                 role="tab"
                 aria-selected={!dictionaryView()}
                 classList={{ active: !dictionaryView() }}
-                onClick={showWordTranslations}
+                onClick={() => showWordTranslations("manual")}
               >
                 {tr("引擎译文", "Translations")}
               </button>
@@ -893,7 +922,7 @@ export function Popup() {
                             </header>
                             <Show when={expanded()}>
                               <div class="result-body">
-                                <EngineContent state={state()} />
+                                <EngineContent state={state()} onRetry={() => requestCurrent(id, "retry")} />
                               </div>
                             </Show>
                           </article>
@@ -932,7 +961,7 @@ export function Popup() {
                       )}
                     </For>
                   </div>
-                  <Show when={!dict()}>
+                  <Show when={!dict() && !localDictionaryProblem()}>
                     <ResultActions
                       text={resultText()}
                       canReplace={
@@ -949,7 +978,13 @@ export function Popup() {
                 <Show when={`${captured()?.request_id}:${active()}`} keyed>
                   {(_key) => (
                     <div class="translation" role="tabpanel">
-                      <EngineContent state={current()} />
+                      <EngineContent state={current()} onRetry={() => requestCurrent(active(), "retry")}>
+                        <Show when={alternateEngine()} keyed>
+                          {id => <button type="button" onClick={() => switchEngine(id)}>
+                            {tr("切换至", "Switch to ")}{engineLabel(id)}
+                          </button>}
+                        </Show>
+                      </EngineContent>
                     </div>
                   )}
                 </Show>
@@ -965,62 +1000,98 @@ export function Popup() {
                 <p class="dict-loading-label">{tr("正在查询词典…", "Looking up dictionary…")}</p>
               </div>
             }>
-            <h1 class="dict-word">{dict()!.word}</h1>
-            <div class="pronunciations">
-              <For each={["uk", "us"] as const}>
-                {(accent) => (
-                  <button
-                    class="pronunciation"
-                    classList={{
-                      playing:
-                        speaking() === accent && audioPhase() === "playing",
-                    }}
-                    aria-busy={
-                      speaking() === accent && audioPhase() === "loading"
-                    }
-                    aria-pressed={speaking() === accent}
-                    onClick={() => void pronounce(accent)}
-                    title={accent === "uk" ? tr("播放英式发音", "Play British pronunciation") : tr("播放美式发音", "Play American pronunciation")}
-                    aria-label={
-                      accent === "uk" ? tr("播放英式发音", "Play British pronunciation") : tr("播放美式发音", "Play American pronunciation")
-                    }
-                  >
-                    <span class="accent-label">
-                      {accent === "uk" ? tr("英", "UK") : tr("美", "US")}
-                    </span>
-                    <span class="phonetic">
-                      {(
-                        accent === "uk"
-                          ? dict()!.phonetic_uk
-                          : dict()!.phonetic_us
-                      )
-                        ? `/${accent === "uk" ? dict()!.phonetic_uk : dict()!.phonetic_us}/`
-                        : tr("点击发音", "Play")}
-                    </span>
-                    <span class="sound-icon">
-                      <Icon name="sound" size={14} />
-                    </span>
-                  </button>
+              <Show when={dict()} keyed fallback={
+                <div role="status">
+                  <h1 class="dict-word">{captured()!.text}</h1>
+                  <p class="dict-loading-label">{localDictionaryProblem() === "missing"
+                    ? tr("这部词库未收录该词。", "This word is not in the local dictionary.")
+                    : tr("无法读取本地词库，请在设置中检查文件。", "Could not read the local dictionary. Check the file in Settings.")}</p>
+                </div>
+              }>
+                {(entry) => (
+                  <>
+                    <h1 class="dict-word">{entry.word}</h1>
+                    <Show when={entry.local}>
+                      <p class="dict-local-source">
+                        <Show when={entry.local?.selected_form}>{word => <>{tr("选词 ", "Selected ")}{word()} · </>}</Show>
+                        {entry.local?.title} · {tr("本地词库", "Local dictionary")}
+                      </p>
+                    </Show>
+                    <div class="pronunciations">
+                      <For each={entry.local?.recordings ?? [{ accent: "uk", key: "" }, { accent: "us", key: "" }] as const}>
+                        {({ accent, key }) => {
+                          const label = accent === "uk" ? tr("播放英式发音", "Play British pronunciation")
+                            : accent === "us" ? tr("播放美式发音", "Play American pronunciation")
+                            : tr("播放词典发音", "Play dictionary audio");
+                          const phonetic = accent === "uk" ? entry.phonetic_uk
+                            : accent === "us" ? entry.phonetic_us : null;
+                          return (
+                            <button
+                              class="pronunciation"
+                              classList={{ playing: speaking() === accent && audioPhase() === "playing" }}
+                              aria-busy={speaking() === accent && audioPhase() === "loading"}
+                              aria-pressed={speaking() === accent}
+                              onClick={() => void pronounce(accent, key || undefined)}
+                              title={label}
+                              aria-label={label}
+                            >
+                              <span class="accent-label">{accent === "uk" ? tr("英", "UK")
+                                : accent === "us" ? tr("美", "US") : tr("词典发音", "Dictionary audio")}</span>
+                              <Show when={phonetic || !key}>
+                                <span class="phonetic">{phonetic ? `/${phonetic}/` : tr("点击发音", "Play")}</span>
+                              </Show>
+                              <span class="sound-icon"><Icon name="sound" size={14} /></span>
+                            </button>
+                          );
+                        }}
+                      </For>
+                      <Show when={entry.local && (!entry.local.recordings.length || localAudioFailed())}>
+                        <button class="pronunciation" type="button" onClick={() => {
+                          stopAudio();
+                          void invoke("speak", { text: entry.word }).catch(() =>
+                            feedback(tr("系统朗读不可用", "System speech is unavailable"), true));
+                        }}>
+                          <span class="sound-icon"><Icon name="sound" size={14} /></span>
+                          {tr("系统朗读", "System speech")}
+                        </button>
+                      </Show>
+                    </div>
+                    <Show when={entry.local && (entry.phonetic_uk || entry.phonetic_us)}>
+                      <div class="pronunciations">
+                        <Show when={entry.phonetic_uk && !entry.local?.recordings.some((recording) => recording.accent === "uk")}>
+                          <span class="phonetic">{tr("英", "UK")} /{entry.phonetic_uk}/</span>
+                        </Show>
+                        <Show when={entry.phonetic_us && !entry.local?.recordings.some((recording) => recording.accent === "us")}>
+                          <span class="phonetic">{tr("美", "US")} /{entry.phonetic_us}/</span>
+                        </Show>
+                      </div>
+                    </Show>
+                    <Show when={entry.exam_types?.length}>
+                      <div class="dict-exams">
+                        <For each={entry.exam_types}>{(label) => <span>{label}</span>}</For>
+                      </div>
+                    </Show>
+                    <div class="dict-senses">
+                      <For each={entry.senses}>
+                        {(sense) => (
+                          <div class="dict-sense">
+                            <span class="dict-pos">{sense.pos || tr("释义", "Definition")}</span>
+                            <span classList={{ "dict-local-text": Boolean(entry.local) }}>{sense.definitions.join("；")}</span>
+                          </div>
+                        )}
+                      </For>
+                    </div>
+                    <Show when={entry.local?.examples.length}>
+                      <div class="dict-examples">
+                        <span class="dict-pos">{tr("例句", "Examples")}</span>
+                        <ul class="dict-local-text">
+                          <For each={entry.local?.examples}>{(example) => <li>{example}</li>}</For>
+                        </ul>
+                      </div>
+                    </Show>
+                  </>
                 )}
-              </For>
-            </div>
-            <Show when={dict()?.exam_types?.length}>
-              <div class="dict-exams">
-                <For each={dict()!.exam_types}>
-                  {(label) => <span>{label}</span>}
-                </For>
-              </div>
-            </Show>
-            <div class="dict-senses">
-              <For each={dict()!.senses}>
-                {(sense) => (
-                  <div class="dict-sense">
-                    <span class="dict-pos">{sense.pos || tr("释义", "Definition")}</span>
-                    <span>{sense.definitions.join("；")}</span>
-                  </div>
-                )}
-              </For>
-            </div>
+              </Show>
             </Show>
           </section>
         </Show>
@@ -1075,7 +1146,7 @@ function ResultActions(props: {
     </div>
   );
 }
-function EngineContent(props: { state?: EngineState }) {
+function EngineContent(props: { state?: EngineState; onRetry: () => void; children?: JSX.Element }) {
   return (
     <Show
       when={props.state?.text}
@@ -1092,7 +1163,10 @@ function EngineContent(props: { state?: EngineState }) {
         >
           <div class="error-row">
             <span>{friendlyError(props.state?.error)}</span>
-            <small>{tr("可切换其他引擎，或检查网络与配置。", "Try another engine, or check your network and settings.")}</small>
+            <div class="retry-actions">
+              <button type="button" onClick={props.onRetry}>{tr("重新翻译", "Retry")}</button>
+              {props.children}
+            </div>
           </div>
         </Show>
       }
@@ -1102,7 +1176,10 @@ function EngineContent(props: { state?: EngineState }) {
         <span class="caret" />
       </Show>
       <Show when={props.state?.status === "error"}>
-        <div class="partial-error">{tr("连接中断，已保留收到的内容", "Connection interrupted; received content was kept")}</div>
+        <div class="partial-error retry-actions">
+          {tr("连接中断，已保留收到的内容", "Connection interrupted; received content was kept")}
+          <button type="button" onClick={props.onRetry}>{tr("重新翻译", "Retry")}</button>
+        </div>
       </Show>
     </Show>
   );
@@ -1118,6 +1195,8 @@ function statusLabel(status?: EngineState["status"]) {
         : tr("正在翻译", "Translating");
 }
 function friendlyError(error = "") {
+  if (error === "cooldown") return tr("此引擎连续失败，已暂停自动请求，可手动重试。", "Automatic requests paused after repeated failures. You can retry now.");
+  if (error.startsWith("手动代理地址无效")) return tr("手动代理地址无效，请检查网络设置。", "Invalid manual proxy. Check Network settings.");
   if (/unsupported language pair.*youdao/i.test(error)) {
     return tr(
       "有道免 Key 接口仅支持中英互译，请切换其他引擎",
@@ -1130,6 +1209,7 @@ function friendlyError(error = "") {
       "Youdao returned the wrong language direction. Try another engine.",
     );
   }
+  if (error.startsWith("API ")) return localizedError(error, "Translation failed. Check credentials and quota.");
   if (error.startsWith("AI ")) {
     return /API Key|API key/.test(error)
       ? tr("请先配置 AI 密钥", "Configure an AI API key first")

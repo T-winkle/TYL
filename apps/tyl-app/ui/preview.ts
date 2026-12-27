@@ -10,7 +10,7 @@ const language = query.get("lang") ?? "zh-CN";
 const scenario = query.get("case") ?? "dict";
 const compareAi = query.get("compareAi") === "true";
 const engines = query.get("allEngines") === "true"
-  ? ["bing", "youdao", "yandex", "iciba", "google", "mymemory", "llm:fixture-a"]
+  ? ["bing", "youdao", "yandex", "iciba", "google", "mymemory", "bilibili", "llm:fixture-a"]
   : ["bing", "youdao"];
 if (compareAi) {
   if (!engines.includes("llm:fixture-a")) engines.push("llm:fixture-a");
@@ -21,6 +21,7 @@ const cfg = {
   language,
   hotkey: "alt+t",
   trigger_mode: "hotkey",
+  excluded_apps: [],
   engines,
   result_display: "tabs",
   remember_last_engine: query.get("rememberLast") === "true",
@@ -52,12 +53,16 @@ mockIPC(
     calls.push({ command, args });
     if (command === "plugin:app|version") return version;
     if (command === "get_settings") return structuredClone(cfg);
+    if (command === "mac_capture_status") return { registered: cfg.trigger_mode === "hotkey" ? true : null, accessibility: query.get("accessibility") !== "false" };
+    if (command === "choose_excluded_app") return { name: "Code", id: navigator.platform.startsWith("Mac") ? "com.microsoft.vscode" : "code" };
     if (command === "get_autostart") return false;
     if (command === "test_llm") return query.get("testError") === "true" ? Promise.reject("AI HTTP 401：API Key 无效或已过期") : 200;
     if (command === "update_ai_model") {
       const edit = args?.edit;
       if (edit?.action === "save") {
-        const model = edit.model;
+        const model = edit.model.provider && edit.model.provider !== "openai"
+          ? { ...edit.model, api_key: "", credential_id: "stored-" + edit.model.id }
+          : edit.model;
         const index = cfg.llm_models.findIndex((item) => item.id === model.id);
         if (index < 0) {
           cfg.llm_models.push(model);

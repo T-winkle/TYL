@@ -26,6 +26,10 @@ pub fn remember_engine_tab(window: tauri::WebviewWindow, request_id: u64, engine
 pub enum ProjectPage {
     Repository,
     Releases,
+    Deepl,
+    Tokenhub,
+    Baidu,
+    Youdao,
 }
 
 /// Open only allowlisted project pages, in the system browser rather than the WebView.
@@ -37,6 +41,10 @@ pub fn open_project_page(window: tauri::WebviewWindow, page: ProjectPage) -> Res
     let url = match page {
         ProjectPage::Repository => "https://github.com/T-winkle/TYL",
         ProjectPage::Releases => "https://github.com/T-winkle/TYL/releases",
+        ProjectPage::Deepl => "https://www.deepl.com/your-account/keys",
+        ProjectPage::Tokenhub => "https://console.cloud.tencent.com/tokenhub/apikey",
+        ProjectPage::Baidu => "https://api.fanyi.baidu.com/manage/developer",
+        ProjectPage::Youdao => "https://ai.youdao.com/console/",
     };
     #[cfg(target_os = "windows")]
     {
@@ -80,6 +88,7 @@ pub fn open_project_page(window: tauri::WebviewWindow, page: ProjectPage) -> Res
 /// 懒加载单引擎翻译（弹窗切 tab 时调用）。结果走 tyl://translate 事件
 /// 回推（service=engine），前端按 service 归位。
 #[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
 pub fn translate_one(
     app: AppHandle,
     text: String,
@@ -88,6 +97,7 @@ pub fn translate_one(
     translation_revision: u64,
     source_language: String,
     target_language: String,
+    kind: crate::pipeline::RequestKind,
 ) {
     if !crate::translate::is_supported_language(&source_language)
         || target_language == "auto"
@@ -108,8 +118,15 @@ pub fn translate_one(
     };
     let rt = crate::runtime::handle().clone();
     std::thread::spawn(move || {
+        // An unavailable online dictionary starts the usual tab fallback chain.
+        if kind == crate::pipeline::RequestKind::Automatic
+            && cfg.result_display == crate::settings::RESULT_DISPLAY_TABS
+        {
+            crate::pipeline::translate_for_mode(&app, &rt, text, cfg, guard, Some(&engine));
+            return;
+        }
         rt.block_on(crate::pipeline::translate_engine(
-            &app, &cfg, &guard, &engine, &text,
+            &app, &cfg, &guard, &engine, &text, kind,
         ));
     });
 }
@@ -246,7 +263,7 @@ pub async fn pronunciation_audio(word: String, accent: String) -> Result<Vec<u8>
         "us" => "2",
         _ => return Err("未知发音类型".into()),
     };
-    let response = crate::translate::client()
+    let response = crate::translate::client()?
         .get("https://dict.youdao.com/dictvoice")
         .query(&[("audio", word.as_str()), ("type", voice_type)])
         .timeout(std::time::Duration::from_secs(8))
@@ -268,6 +285,116 @@ pub async fn pronunciation_audio(word: String, accent: String) -> Result<Vec<u8>
         return Err("暂无此单词的发音".into());
     }
     Ok(bytes.to_vec())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn local_pronunciation_audio(
+    app: AppHandle,
+    request_id: u64,
+    key: String,
+) -> Result<crate::translate::local_dictionary::LocalAudio, String> {
+    let dictionary = app
+        .state::<std::sync::Arc<crate::pipeline::Pipeline>>()
+        .local_dictionary_for(request_id)
+        .ok_or("本次查词已结束，请重新选词")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::translate::local_dictionary::audio(&dictionary, &key)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[tauri::command]
+pub async fn choose_excluded_app(
+    window: tauri::WebviewWindow,
+) -> Result<Option<crate::settings::ExcludedApp>, String> {
+    if window.label() != "settings" {
+        return Err("Only Settings can select applications".into());
+    }
+    let dialog = rfd::AsyncFileDialog::new().set_parent(&window);
+    #[cfg(target_os = "macos")]
+    let dialog = dialog
+        .set_directory("/Applications")
+        .add_filter("Applications", &["app"]);
+    #[cfg(target_os = "windows")]
+    let dialog = dialog.add_filter("Applications", &["exe"]);
+    let Some(file) = dialog.pick_file().await else {
+        return Ok(None);
+    };
+    let path = file.path();
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or("无法读取应用名称")?
+        .to_owned();
+    #[cfg(target_os = "macos")]
+    let id = {
+        use objc2_foundation::{NSBundle, NSString};
+        NSBundle::bundleWithPath(&NSString::from_str(&path.to_string_lossy()))
+            .and_then(|bundle| bundle.bundleIdentifier())
+            .ok_or("无法读取应用的 Bundle ID")?
+            .to_string()
+    };
+    #[cfg(target_os = "windows")]
+    let id = {
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
+            return Err("请选择应用的 .exe 文件".into());
+        }
+        name.clone()
+    };
+    Ok(Some(crate::settings::ExcludedApp {
+        id: id.to_ascii_lowercase(),
+        name,
+    }))
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[tauri::command]
+pub async fn choose_local_dictionary(
+    window: tauri::WebviewWindow,
+) -> Result<Option<crate::translate::local_dictionary::LocalDictionary>, String> {
+    let Some(file) = rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .add_filter("MDX", &["mdx"])
+        .pick_file()
+        .await
+    else {
+        return Ok(None);
+    };
+    let path = file.path().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::translate::local_dictionary::inspect(path).map(Some)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[tauri::command]
+pub async fn choose_dictionary_audio(
+    window: tauri::WebviewWindow,
+) -> Result<Option<Vec<std::path::PathBuf>>, String> {
+    let Some(files) = rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .add_filter("MDD", &["mdd"])
+        .pick_files()
+        .await
+    else {
+        return Ok(None);
+    };
+    let paths = files
+        .into_iter()
+        .map(|file| file.path().to_owned())
+        .collect();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::translate::local_dictionary::inspect_audio_files(paths).map(Some)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(target_os = "windows")]
@@ -329,31 +456,34 @@ pub async fn replace_selection(
 
 // ── 设置 ─────────────────────────────────────────────────
 
-/// Tests the entered AI fields without saving them or sending selected text.
+/// Tests the entered engine settings without saving them or sending selected text.
 #[tauri::command]
-pub async fn test_llm(config: crate::settings::LlmSettings) -> Result<u64, String> {
-    let config = crate::translate::llm::LlmConfig::from(&config);
+pub async fn test_llm(
+    window: tauri::WebviewWindow,
+    config: crate::settings::LlmSettings,
+) -> Result<u64, String> {
+    if window.label() != "settings" {
+        return Err("Only Settings can test providers".into());
+    }
     let started = std::time::Instant::now();
-    let result = crate::translate::llm::translate_stream(
-        &config,
-        "Good morning.",
-        "en",
-        "zh-CN",
-        &mut |_| {},
-    )
-    .await;
+    let result =
+        crate::translate::api::translate(&config, "Good morning.", "en", "zh-CN", &mut |_| {})
+            .await;
     match result {
         Ok(_) => Ok(started.elapsed().as_millis() as u64),
         Err(error) => {
-            crate::logger::warn(&format!("[llm/test] {error}"));
+            crate::logger::warn(&format!("[translate/test] {error}"));
             Err(error)
         }
     }
 }
 
 #[tauri::command]
-pub fn get_settings() -> crate::settings::Settings {
-    crate::settings::current()
+pub fn get_settings(window: tauri::WebviewWindow) -> Result<crate::settings::Settings, String> {
+    if window.label() != "settings" {
+        return Err("Only Settings can read provider settings".into());
+    }
+    Ok(crate::settings::current())
 }
 
 #[tauri::command]
@@ -363,7 +493,7 @@ pub async fn update_ai_model(
     edit: crate::settings::AiModelEdit,
 ) -> Result<crate::settings::AiModelUpdate, String> {
     if window.label() != "settings" {
-        return Err("AI model settings are only available in the settings window".into());
+        return Err("Provider settings are only available in the settings window".into());
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
     let handle = app.clone();
@@ -391,18 +521,14 @@ pub async fn save_settings(
     app: AppHandle,
     settings: crate::settings::Settings,
 ) -> Result<(), String> {
-    // 手动代理格式前置校验：错了当场报，不让用户带着坏代理静默直连。
+    if settings.dictionary.enabled
+        && settings.dictionary.provider == crate::settings::DICTIONARY_LOCAL
+        && settings.dictionary.local.is_none()
+    {
+        return Err("请先选择 MDX 词库".into());
+    }
     if settings.proxy.mode == "manual" {
-        let url = settings.proxy.url.trim();
-        if url.is_empty() {
-            return Err("代理地址不能为空（或改用其他模式）".into());
-        }
-        let valid = url.starts_with("http://")
-            || url.starts_with("https://")
-            || url.starts_with("socks5://");
-        if !valid {
-            return Err("代理地址需以 http:// 或 socks5:// 开头".into());
-        }
+        settings.proxy.manual_proxy()?;
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
     let handle = app.clone();

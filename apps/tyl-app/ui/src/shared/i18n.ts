@@ -13,6 +13,7 @@ function systemLocale(): Locale {
 }
 
 const [locale, setLocale] = createSignal<Locale>(systemLocale());
+export { locale };
 
 export function applyLanguage(preference: LanguagePreference | string = "system") {
   const next: Locale =

@@ -102,7 +102,7 @@ fn invalidate_session() {
 
 /// 词典查询（tlookupv3）。返回原始 JSON 由 dictionary.rs 解析。
 pub async fn lookup_raw(word: &str) -> Result<Value, String> {
-    let client = super::client();
+    let client = super::client()?;
     for attempt in 0..2 {
         let s = session(&client).await?;
         let resp = ua_headers(

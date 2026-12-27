@@ -26,7 +26,7 @@ pub async fn translate(text: &str, source: &str, target: &str) -> Result<String,
 }
 
 async fn translate_part(text: &str, source: &str, target: &str) -> Result<String, String> {
-    let client = super::client();
+    let client = super::client()?;
     let source = if source == "auto" {
         "Autodetect"
     } else {

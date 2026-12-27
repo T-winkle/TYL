@@ -13,9 +13,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Icon, type IconName } from "../shared/Icon";
 import { AddAiEngineButton } from "./AddAiEngineButton";
-import { AiModelDialog, DeleteAiModelDialog, modelLabel, modelReady, newModel, type AiModel, type AiModelEdit, type AiModelUpdate } from "./AiModels";
+import { AiModelDialog, DeleteAiModelDialog, isOpenAi, modelDescription, modelLabel, modelReady, newModel, type AiModel, type AiModelEdit, type AiModelUpdate } from "./AiModels";
 import { Switch, SWITCH_SLIDE_MS } from "./Switch";
 import { Logo } from "../shared/Logo";
+import { MacAccessibilityHelp } from "../shared/MacAccessibilityHelp";
 import { applyTheme, type ColorScheme, type Theme } from "../shared/theme";
 import { installContextMenuGuard } from "../shared/contextMenu";
 import { isMac, isWindows } from "../shared/platform";
@@ -31,13 +32,23 @@ import {
   type TranslationLanguage,
 } from "../shared/languages";
 
+interface ExcludedApp {
+  id: string;
+  name: string;
+}
 interface Proxy {
   mode: string; // "off" | "system" | "manual"
   url: string;
 }
 interface DictionarySettings {
   enabled: boolean;
-  provider: "auto" | "youdao" | "iciba" | "bing";
+  provider: "auto" | "youdao" | "iciba" | "bing" | "local";
+  local?: LocalDictionary;
+}
+interface LocalDictionary {
+  path: string;
+  title: string;
+  audio_files: string[];
 }
 interface LanguageRoutingSettings {
   mode: "smart" | "fixed_target" | "fixed_pair";
@@ -50,6 +61,7 @@ interface SettingsData {
   language: LanguagePreference;
   hotkey: string;
   trigger_mode: "hotkey" | "automatic";
+  excluded_apps: ExcludedApp[];
   /** 有序启用引擎；第一个 = 主引擎（弹窗 tab 顺序同此） */
   engines: string[];
   result_display: "tabs" | "stacked";
@@ -87,6 +99,7 @@ const ALL_ENGINE_IDS = [
   "iciba",
   "google",
   "mymemory",
+  "bilibili",
 ];
 
 function engineMeta(id: string): { label: string; desc: string } {
@@ -97,6 +110,7 @@ function engineMeta(id: string): { label: string; desc: string } {
     iciba: { label: tr("金山", "Kingsoft"), desc: tr("中短文本，国内访问较快", "Short and medium text; fast access in China") },
     google: { label: "Google", desc: tr("多语言翻译，部分网络需代理", "Multilingual translation; some networks require a proxy") },
     mymemory: { label: "MyMemory", desc: tr("社区翻译记忆库", "Community translation memory") },
+    bilibili: { label: tr("哔哩翻译", "Bilibili"), desc: tr("Index-Translate 流式翻译，免 Key", "Key-free streaming with Index-Translate") },
   }[id] ?? { label: id, desc: "" };
 }
 
@@ -162,6 +176,7 @@ export function Settings() {
   const [tab, setTab] = createSignal<Tab>("general");
   const [saved, setSaved] = createSignal<SettingsData>();
   const [saving, setSaving] = createSignal(false);
+  const [choosingFile, setChoosingFile] = createSignal(false);
   const [models, setModels] = createSignal<AiModel[]>([]);
   const [modelEditor, setModelEditor] = createSignal<{ model: AiModel; existing: boolean }>();
   const [modelToDelete, setModelToDelete] = createSignal<AiModel>();
@@ -187,6 +202,7 @@ export function Settings() {
     network: 0,
     about: 0,
   };
+  let unlistenPermission: Promise<UnlistenFn> | undefined;
   let unlistenMode: Promise<UnlistenFn> | undefined;
   let removeRecording: (() => void) | undefined;
   const dirty = () => Boolean(s()) && JSON.stringify(s()) !== JSON.stringify(saved());
@@ -223,6 +239,7 @@ export function Settings() {
     removeWindowDrag();
     removeRecording?.();
     void unlistenMode?.then(remove => remove());
+    void unlistenPermission?.then(remove => remove());
     if (isMac) window.removeEventListener("focus", refreshMacCaptureStatus);
   });
 
@@ -236,7 +253,10 @@ export function Settings() {
       void refreshMacCaptureStatus();
     });
     removeContextMenu = installContextMenuGuard();
-    if (isMac) window.addEventListener("focus", refreshMacCaptureStatus);
+    if (isMac) {
+      window.addEventListener("focus", refreshMacCaptureStatus);
+      unlistenPermission = listen("tyl://accessibility-granted", refreshMacCaptureStatus);
+    }
     const cancelDrag = () => {
       dragOrigin = undefined;
     };
@@ -314,6 +334,41 @@ export function Settings() {
     patch({ dictionary: { ...s()!.dictionary, ...p } });
   };
 
+  const addExcludedApp = async () => {
+    if (saving() || choosingFile()) return;
+    setChoosingFile(true);
+    try {
+      const app = await invoke<ExcludedApp | null>("choose_excluded_app");
+      if (!app) return;
+      const apps = s()!.excluded_apps;
+      if (!apps.some(item => item.id === app.id)) patch({ excluded_apps: [...apps, app] });
+    } catch (error) {
+      showError(localizedError(error, "Could not identify the selected application."));
+    } finally {
+      setChoosingFile(false);
+    }
+  };
+
+  const chooseDictionaryFiles = async (kind: "mdx" | "mdd") => {
+    if (saving() || choosingFile()) return;
+    setChoosingFile(true);
+    try {
+      if (kind === "mdx") {
+        const local = await invoke<LocalDictionary | null>("choose_local_dictionary");
+        if (local) patchDictionary({ local, provider: "local" });
+      } else {
+        const local = s()?.dictionary.local;
+        if (!local) return;
+        const audio_files = await invoke<string[] | null>("choose_dictionary_audio");
+        if (audio_files) patchDictionary({ local: { ...local, audio_files } });
+      }
+    } catch (error) {
+      showError(localizedError(error, "Could not open the dictionary files"));
+    } finally {
+      setChoosingFile(false);
+    }
+  };
+
   const patchLanguageRouting = (p: Partial<LanguageRoutingSettings>) => {
     patch({ language_routing: { ...s()!.language_routing, ...p } });
   };
@@ -334,7 +389,7 @@ export function Settings() {
   const engineDetails = (id: string) => {
     const profile = models().find((item) => item.id === id);
     return profile
-      ? { label: modelLabel(profile), desc: profile.model.trim() || tr("未配置模型 ID", "No model ID configured") }
+      ? { label: modelLabel(profile), desc: modelDescription(profile) }
       : engineMeta(id);
   };
 
@@ -372,7 +427,7 @@ export function Settings() {
       engines?.length === 1 && engines[0] === props.model.id,
     );
     return (
-      <div class="engine-tools" role="group" aria-label={tr("AI 引擎操作", "AI engine actions")}>
+      <div class="engine-tools" role="group" aria-label={tr("引擎操作", "Engine actions")}>
         <button type="button" class="icon-btn"
           aria-label={`${tr("编辑引擎", "Edit engine")}: ${modelLabel(props.model)}`}
           title={tr("编辑引擎", "Edit engine")} disabled={saving()} onClick={() => openModel(props.model)}>
@@ -427,7 +482,11 @@ export function Settings() {
 
   const save = async () => {
     const cur = s();
-    if (!cur || saving()) return;
+    if (!cur || saving() || choosingFile()) return;
+    if (cur.dictionary.enabled && cur.dictionary.provider === "local" && !cur.dictionary.local) {
+      showError(tr("请先选择 MDX 词库", "Choose an MDX dictionary first"));
+      return;
+    }
     if (!cur.hotkey.trim()) {
       showError(tr("热键不能为空", "The shortcut cannot be empty"));
       return;
@@ -438,8 +497,12 @@ export function Settings() {
         showError(tr("代理地址不能为空（或改用其他模式）", "Enter a proxy address or choose another mode"));
         return;
       }
-      if (!/^(https?|socks5):\/\//i.test(proxy)) {
-        showError(tr("代理地址格式不正确，请检查协议和地址", "The proxy URL is invalid. Check the scheme and address."));
+      try {
+        const url = new URL(proxy);
+        if (!/^https?:\/\/[^/]/i.test(proxy) || /[\\?#\s]/.test(proxy) || !url.hostname || url.port === "0" || url.pathname !== "/")
+          throw new Error();
+      } catch {
+        showError(tr("手动代理地址无效，请填写完整的 HTTP 或 HTTPS 地址", "Enter a valid HTTP or HTTPS proxy address."));
         return;
       }
     }
@@ -614,7 +677,7 @@ export function Settings() {
                   </div>
                   <button
                     class="primary"
-                    disabled={!dirty() || saving()}
+                    disabled={!dirty() || saving() || choosingFile()}
                     onClick={() => void save()}
                   >
                     {saving() ? tr("正在保存…", "Saving…") : tr("保存更改", "Save changes")}
@@ -627,18 +690,7 @@ export function Settings() {
               </Show>
               <Show when={tab() === "capture" && macCaptureStatus()?.accessibility === false}>
                 <div class="settings-message capture-permission" role="status">
-                  <span>{tr("请在系统设置中允许 TYL 通过辅助功能读取选中文字。", "Allow TYL to read selected text in System Settings → Accessibility.")}</span>
-                  <div class="capture-actions">
-                    <button class="test-connection" type="button" onClick={() => {
-                      void invoke("open_accessibility_settings").catch((e) =>
-                        showError(localizedError(e, "Could not open Accessibility settings")));
-                    }}>
-                      {tr("打开辅助功能设置", "Open Accessibility Settings")}
-                    </button>
-                    <button class="test-connection" type="button" onClick={() => void refreshMacCaptureStatus()}>
-                      {tr("重新检查", "Check again")}
-                    </button>
-                  </div>
+                  <MacAccessibilityHelp onError={showError} onRecheck={refreshMacCaptureStatus} />
                 </div>
               </Show>
               <Show when={tab() !== "about" && restartRequired()}>
@@ -776,6 +828,32 @@ export function Settings() {
                       </Show>
                     </Show>
                   </section>
+
+                  <Show when={cur().trigger_mode === "automatic"}>
+                    <section class="group excluded-apps">
+                      <div class="row">
+                        <div class="row-text">
+                          <div class="label">{tr("忽略以下应用", "Excluded applications")}</div>
+                          <p class="hint">{tr("在这些应用中划词时不读取选区，也不弹窗。", "Skip selection capture and popups in these apps.")}</p>
+                        </div>
+                        <button class="test-connection" type="button" disabled={saving() || choosingFile()} onClick={addExcludedApp}>
+                          {tr("添加应用", "Add application")}
+                        </button>
+                      </div>
+                      <For each={cur().excluded_apps}>{app =>
+                        <div class="row">
+                          <div class="row-text">
+                            <span class="label">{app.name}</span>
+                            <span class="hint">{isMac ? app.id : app.name + ".exe"}</span>
+                          </div>
+                          <button type="button" class="test-connection" aria-label={tr("移除 ", "Remove ") + app.name}
+                            onClick={() => patch({ excluded_apps: cur().excluded_apps.filter(item => item.id !== app.id) })}>
+                            {tr("移除", "Remove")}
+                          </button>
+                        </div>
+                      }</For>
+                    </section>
+                  </Show>
 
                   <section class="group">
                     <div class="group-title">{tr("选区", "Selection")}</div>
@@ -1025,7 +1103,7 @@ export function Settings() {
                         </p>
                       </div>
                       <AddAiEngineButton ref={(element) => { addModelButton = element; }}
-                        label={tr("添加 AI 引擎", "Add AI engine")}
+                        label={tr("添加引擎", "Add engine")}
                         disabled={saving()} onClick={() => openModel()} />
                     </header>
                     <Show when={modelNotice()}><p class="model-notice" role="status"><Icon name="check" size={14} />{modelNotice()}</p></Show>
@@ -1041,7 +1119,9 @@ export function Settings() {
                             <div class="row-text">
                               <div class="label engine-label">
                                 <span>{engineDetails(id).label}</span>
-                                <Show when={models().some((model) => model.id === id)}><span class="engine-ai-tag">AI</span></Show>
+                                <Show when={models().find((model) => model.id === id)}>{(profile) =>
+                                  <span class="engine-ai-tag">{isOpenAi(profile()) ? "AI" : "API"}</span>
+                                }</Show>
                                 <Show when={i() === 0}>
                                   <span class="preferred-badge">
                                     {cur().result_display === "stacked" && cur().stacked_request !== "on_demand"
@@ -1110,7 +1190,7 @@ export function Settings() {
                       </For>
                     </div>
                     <Show when={models().some((model) => !displayedEngines().includes(model.id))}>
-                      <div class="disabled-model-label">{tr("未启用的 AI 引擎", "Disabled AI engines")}</div>
+                      <div class="disabled-model-label">{tr("未启用的自备密钥引擎", "Disabled custom engines")}</div>
                       <div class="engine-list disabled-models">
                         <For each={models().filter((model) => !displayedEngines().includes(model.id))}>
                           {(model) => (
@@ -1133,7 +1213,7 @@ export function Settings() {
                       </div>
                     </Show>
                     <Show when={cur().result_display === "stacked" && cur().stacked_request !== "on_demand" && cur().engines.some((id) => models().some((model) => model.id === id))}>
-                      <p class="hint engine-cost-note">{tr("并行请求会向每个已启用的 AI 引擎发送原文，可能分别计费。", "Parallel requests send the source text to each enabled AI engine, which may be billed separately.")}</p>
+                      <p class="hint engine-cost-note">{tr("并行请求会向每个已启用的引擎发送原文，可能分别计费。", "Parallel requests send the source text to each enabled engine, which may be billed separately.")}</p>
                     </Show>
                   </section>
 
@@ -1156,7 +1236,9 @@ export function Settings() {
                         <div class="hint">
                           {cur().dictionary.provider === "auto"
                             ? tr("自动按有道 → 金山 → 必应的顺序降级", "Automatically try Youdao → Kingsoft → Bing")
-                            : tr("固定使用所选词典，失败时不切换数据源", "Use only the selected dictionary with no fallback")}
+                            : cur().dictionary.provider === "local"
+                              ? tr("英文单词本地查询。查看引擎译文时会联网。", "English word lookup runs locally. Engine translations use the network.")
+                              : tr("固定使用所选词典，失败时不切换数据源", "Use only the selected dictionary with no fallback")}
                         </div>
                       </div>
                       <div class="select-wrap dictionary-select-wrap">
@@ -1171,10 +1253,55 @@ export function Settings() {
                           <option value="youdao">{tr("有道词典", "Youdao Dictionary")}</option>
                           <option value="iciba">{tr("金山词典", "Kingsoft Dictionary")}</option>
                           <option value="bing">{tr("必应词典", "Bing Dictionary")}</option>
+                          <Show when={isMac || isWindows}>
+                            <option value="local">{tr("本地 MDX", "Local MDX")}</option>
+                          </Show>
                         </select>
                         <span class="select-chevron"><Icon name="down" size={15} /></span>
                       </div>
                     </div>
+                    <Show when={cur().dictionary.provider === "local" && cur().dictionary.enabled}>
+                      <div class="row">
+                        <div class="row-text">
+                          <div class="label" title={cur().dictionary.local?.path}>
+                            {cur().dictionary.local?.title ?? tr("尚未选择词库", "No dictionary selected")}
+                          </div>
+                          <div class="hint">
+                            {tr("TYL 读取原文件。更改文件位置后，请重新选择。", "TYL reads the original file. Select it again if you move it.")}
+                          </div>
+                        </div>
+                        <button class="test-connection" type="button" disabled={saving() || choosingFile()}
+                          onClick={() => void chooseDictionaryFiles("mdx")}>
+                          {tr("选择 MDX", "Choose MDX")}
+                        </button>
+                      </div>
+                      <Show when={cur().dictionary.local} keyed>
+                        {(local) => (
+                          <div class="row">
+                            <div class="row-text">
+                              <div class="label">{tr("词典发音包（可选）", "Pronunciation files (optional)")}</div>
+                              <div class="hint" title={local.audio_files.join("\n")}>
+                                {local.audio_files.length
+                                  ? tr(`已关联 ${local.audio_files.length} 个 MDD 文件`, `${local.audio_files.length} MDD file(s) linked`)
+                                  : tr("可选择配套 MDD 文件", "Choose companion MDD files")}
+                              </div>
+                            </div>
+                            <div class="dictionary-file-actions">
+                              <button class="test-connection" type="button" disabled={saving() || choosingFile()}
+                                onClick={() => void chooseDictionaryFiles("mdd")}>
+                                {tr("选择 MDD", "Choose MDD")}
+                              </button>
+                              <Show when={local.audio_files.length > 0}>
+                                <button class="test-connection" type="button" disabled={saving() || choosingFile()}
+                                  onClick={() => patchDictionary({ local: { ...local, audio_files: [] } })}>
+                                  {tr("清除关联", "Unlink")}
+                                </button>
+                              </Show>
+                            </div>
+                          </div>
+                        )}
+                      </Show>
+                    </Show>
                   </section>
                 </Show>
 

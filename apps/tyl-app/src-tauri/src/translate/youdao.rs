@@ -94,7 +94,7 @@ fn md5(msg: &[u8]) -> String {
 }
 
 /// 目标语言映射：内部码 → 有道码。
-fn map_target(target: &str) -> String {
+pub(super) fn map_target(target: &str) -> String {
     match target {
         "zh-CN" => "zh-CHS".into(),
         "zh-TW" => "zh-CHT".into(),
@@ -254,7 +254,7 @@ async fn translate_part(
     direction: YoudaoDirection,
 ) -> Result<String, String> {
     let (sgn, t) = sign(text);
-    let client = super::client();
+    let client = super::client()?;
     let resp = client
         .post(ENDPOINT)
         .form(&[
@@ -345,7 +345,7 @@ fn parse_translation(v: &Value) -> Result<String, String> {
 /// 关键段：ec.word.{usphone,ukphone,trs[].{pos,tran}}、ec.exam_type。
 pub async fn lookup_raw(word: &str) -> Result<Value, String> {
     let (sgn, t) = sign(word);
-    let client = super::client();
+    let client = super::client()?;
     let resp = client
         .post(ENDPOINT)
         .form(&[

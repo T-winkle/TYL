@@ -26,6 +26,12 @@ pub enum StackedRequest {
     Parallel,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ExcludedApp {
+    pub id: String,
+    pub name: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Settings {
@@ -34,6 +40,7 @@ pub struct Settings {
     /// 全局热键（解析失败回退默认）。
     pub hotkey: String,
     pub trigger_mode: TriggerMode,
+    pub excluded_apps: Vec<ExcludedApp>,
     /// 启用的引擎（有序，第一个 = 主引擎/默认展示；弹窗 tab 顺序同此）。
     /// Built-in IDs or stable IDs from `llm_models`.
     pub engines: Vec<String>,
@@ -49,7 +56,7 @@ pub struct Settings {
     pub color_scheme: String,
     /// Whether the popup shows the captured source text.
     pub show_source: bool,
-    /// OpenAI-compatible profiles. Only IDs in `engines` are enabled.
+    /// User-configured providers retain the original llm_models field and llm: IDs.
     pub llm_models: Vec<LlmModel>,
     /// 网络代理。
     pub proxy: ProxySettings,
@@ -63,9 +70,47 @@ pub struct Settings {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct LlmSettings {
+    #[serde(skip_serializing_if = "Provider::is_openai")]
+    pub provider: Provider,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub app_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub region: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub credential_id: String,
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    #[default]
+    Openai,
+    Deepl,
+    Tokenhub,
+    Baidu,
+    Youdao,
+    #[serde(other)]
+    Unknown,
+}
+
+impl Provider {
+    fn is_openai(&self) -> bool {
+        *self == Self::Openai
+    }
+
+    fn label(self, language: &str) -> &'static str {
+        use crate::i18n::text;
+        match self {
+            Self::Deepl => "DeepL",
+            Self::Tokenhub => text(language, "腾讯云翻译", "Tencent Cloud"),
+            Self::Baidu => text(language, "百度翻译", "Baidu Translate"),
+            Self::Youdao => text(language, "有道智云", "Youdao Cloud"),
+            _ => "",
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -100,7 +145,7 @@ impl AiModelEdit {
 
     fn apply(self, settings: &mut Settings) -> Result<(), String> {
         if !is_ai_id(self.id()) {
-            return Err("AI 引擎标识无效".into());
+            return Err("引擎标识无效".into());
         }
         match self {
             Self::Save { mut model } => {
@@ -111,8 +156,18 @@ impl AiModelEdit {
                 if model.name.chars().count() > 60 {
                     return Err("显示名称不能超过 60 个字符".into());
                 }
-                use crate::translate::llm::{validate, LlmConfig};
-                validate(&LlmConfig::from(&model.config))?;
+                let cfg = &mut model.config;
+                cfg.app_id = cfg.app_id.trim().to_owned();
+                cfg.region = cfg.region.trim().to_owned();
+                // A saved credential can only be reused by its original profile and provider.
+                cfg.credential_id.clear();
+                if let Some(old) = settings.ai_model(&model.id) {
+                    if old.config.provider != cfg.provider {
+                        return Err("更换服务商请添加新引擎".into());
+                    }
+                    cfg.credential_id.clone_from(&old.config.credential_id);
+                }
+                crate::translate::api::validate(cfg)?;
                 if let Some(existing) = settings
                     .llm_models
                     .iter_mut()
@@ -137,16 +192,27 @@ impl AiModelEdit {
 }
 
 impl LlmModel {
-    fn label(&self) -> &str {
-        if self.name.trim().is_empty() {
+    fn label(&self, language: &str) -> &str {
+        if !self.name.trim().is_empty() {
+            self.name.trim()
+        } else if self.config.provider == Provider::Openai {
             self.config.model.trim()
         } else {
-            self.name.trim()
+            self.config.provider.label(language)
         }
     }
 }
 
 impl Settings {
+    pub fn excludes_selection(&self, target: Option<&str>) -> bool {
+        self.trigger_mode == TriggerMode::Automatic
+            && target.is_some_and(|id| {
+                self.excluded_apps
+                    .iter()
+                    .any(|app| app.id.eq_ignore_ascii_case(id))
+            })
+    }
+
     pub(crate) fn remembers_engine_tab(&self) -> bool {
         self.result_display == RESULT_DISPLAY_TABS && self.remember_last_engine
     }
@@ -165,8 +231,10 @@ impl Settings {
         self.engines
             .iter()
             .filter_map(|id| self.ai_model(id))
-            .filter(|model| !model.label().is_empty())
-            .map(|model| (model.id.clone(), model.label().into()))
+            .filter_map(|model| {
+                let label = model.label(&self.language);
+                (!label.is_empty()).then(|| (model.id.clone(), label.into()))
+            })
             .collect()
     }
 }
@@ -176,7 +244,7 @@ impl Settings {
 pub struct ProxySettings {
     /// "off" | "system" | "manual"
     pub mode: String,
-    /// 手动模式：http://host:port 或 socks5://host:port
+    /// 手动模式：http://host:port 或 https://host:port
     pub url: String,
 }
 
@@ -198,8 +266,9 @@ pub struct LanguageRoutingSettings {
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct DictionarySettings {
     pub enabled: bool,
-    /// "auto" | "youdao" | "iciba" | "bing".
     pub provider: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local: Option<crate::translate::local_dictionary::LocalDictionary>,
 }
 
 impl Default for DictionarySettings {
@@ -207,6 +276,7 @@ impl Default for DictionarySettings {
         Self {
             enabled: true,
             provider: DICTIONARY_AUTO.into(),
+            local: None,
         }
     }
 }
@@ -227,6 +297,7 @@ impl<'de> Deserialize<'de> for DictionarySettings {
                 enabled: bool,
                 #[serde(default = "default_dictionary_provider")]
                 provider: String,
+                local: Option<crate::translate::local_dictionary::LocalDictionary>,
             },
         }
 
@@ -235,7 +306,15 @@ impl<'de> Deserialize<'de> for DictionarySettings {
                 enabled,
                 ..Self::default()
             },
-            Compatible::Object { enabled, provider } => Self { enabled, provider },
+            Compatible::Object {
+                enabled,
+                provider,
+                local,
+            } => Self {
+                enabled,
+                provider,
+                local,
+            },
         })
     }
 }
@@ -254,6 +333,7 @@ impl Default for Settings {
             language: crate::i18n::SYSTEM.into(),
             hotkey: "alt+t".into(),
             trigger_mode: TriggerMode::Hotkey,
+            excluded_apps: Vec::new(),
             engines: vec!["bing".into(), "youdao".into()],
             result_display: RESULT_DISPLAY_TABS.into(),
             remember_last_engine: false,
@@ -274,6 +354,10 @@ impl Default for Settings {
 impl Default for LlmSettings {
     fn default() -> Self {
         Self {
+            provider: Provider::Openai,
+            app_id: String::new(),
+            region: String::new(),
+            credential_id: String::new(),
             base_url: "https://api.openai.com/v1".into(),
             api_key: String::new(),
             model: "gpt-4o-mini".into(),
@@ -320,7 +404,9 @@ pub fn settings_path() -> PathBuf {
 }
 
 /// 合法引擎 id。
-pub const ENGINE_IDS: [&str; 6] = ["bing", "youdao", "yandex", "iciba", "google", "mymemory"];
+pub const ENGINE_IDS: [&str; 7] = [
+    "bing", "youdao", "yandex", "iciba", "google", "mymemory", "bilibili",
+];
 const LEGACY_LLM: &str = "llm";
 const MIGRATED_LLM: &str = "llm:legacy";
 
@@ -343,7 +429,9 @@ pub const LANGUAGE_CODES: [&str; 10] = [
 ];
 pub const COLOR_SCHEMES: [&str; 3] = ["jade", "indigo", "plum"];
 pub const DICTIONARY_AUTO: &str = "auto";
-pub const DICTIONARY_PROVIDERS: [&str; 4] = [DICTIONARY_AUTO, "youdao", "iciba", "bing"];
+pub const DICTIONARY_LOCAL: &str = "local";
+pub const DICTIONARY_PROVIDERS: [&str; 5] =
+    [DICTIONARY_AUTO, "youdao", "iciba", "bing", DICTIONARY_LOCAL];
 pub const LANGUAGES: [&str; 3] = [crate::i18n::SYSTEM, crate::i18n::ZH_CN, crate::i18n::EN_US];
 
 /// 加载并规范化配置。启动时调用。
@@ -425,13 +513,31 @@ pub fn save(mut s: Settings) -> Result<(), String> {
 /// current settings there so neither operation can overwrite the other's data.
 pub fn update_ai_model(edit: AiModelEdit) -> Result<AiModelUpdate, String> {
     let mut settings = current();
+    let id = edit.id().to_owned();
+    let old = settings
+        .ai_model(&id)
+        .map(|m| m.config.credential_id.clone())
+        .unwrap_or_default();
     edit.apply(&mut settings)?;
+    let mut next = String::new();
+    if let Some(model) = settings.llm_models.iter_mut().find(|m| m.id == id) {
+        let cfg = &mut model.config;
+        if cfg.provider != Provider::Openai && !cfg.api_key.is_empty() {
+            cfg.credential_id = crate::credentials::store(cfg.provider, &cfg.api_key)?;
+            cfg.api_key.clear();
+        }
+        next.clone_from(&cfg.credential_id);
+    }
     let update = AiModelUpdate {
         models: settings.llm_models.clone(),
         engines: settings.engines.clone(),
     };
-    persist(settings)?;
-    Ok(update)
+    // Write the new secret first. Retire the previous one only after settings commit.
+    let result = persist(settings);
+    if next != old {
+        crate::credentials::remove(if result.is_ok() { &old } else { &next });
+    }
+    result.map(|_| update)
 }
 
 fn persist(s: Settings) -> Result<(), String> {
@@ -560,28 +666,24 @@ fn normalize_language_routing(s: &mut Settings) {
     }
 }
 
+pub const INVALID_PROXY: &str = "手动代理地址无效，请填写完整的 HTTP 或 HTTPS 地址";
+
 impl ProxySettings {
-    /// 解析代理 URL 为 reqwest 输入。None = 直连。
-    /// - manual：用用户填的 url（http/socks5）
-    /// - system：使用已读取的 Windows 手动代理；macOS 由网络层分协议处理
-    /// - off：直连，不使用代理
-    pub fn reqwest_proxy(
-        &self,
-        system_proxy: Option<&str>,
-    ) -> Option<Result<reqwest::Proxy, String>> {
-        match self.mode.as_str() {
-            "manual" => {
-                let url = self.url.trim();
-                if url.is_empty() {
-                    None
-                } else {
-                    Some(reqwest::Proxy::all(url).map_err(|e| format!("代理地址无效: {e}")))
-                }
-            }
-            "system" => system_proxy
-                .map(|u| reqwest::Proxy::all(u).map_err(|e| format!("系统代理无效: {e}"))),
-            _ => None,
+    pub fn manual_proxy(&self) -> Result<reqwest::Proxy, String> {
+        let raw = self.url.trim();
+        let (scheme, address) = raw.split_once("://").ok_or(INVALID_PROXY)?;
+        if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+            || address.starts_with('/')
+            || raw.contains(['\\', '?', '#'])
+            || raw.chars().any(char::is_whitespace)
+        {
+            return Err(INVALID_PROXY.into());
         }
+        let url = reqwest::Url::parse(raw).map_err(|_| INVALID_PROXY)?;
+        if !url.has_host() || url.port() == Some(0) || url.path() != "/" {
+            return Err(INVALID_PROXY.into());
+        }
+        reqwest::Proxy::all(url).map_err(|_| INVALID_PROXY.into())
     }
 }
 
@@ -765,6 +867,22 @@ mod tests {
     }
 
     #[test]
+    fn exclusions_are_exact_and_only_apply_to_automatic_selection() {
+        assert!(settings_from_json("{}").excluded_apps.is_empty());
+        let mut cfg = settings_from_json(
+            r#"{"trigger_mode":"automatic","excluded_apps":[
+            {"name":"Code","id":"code"}, {"name":"Notes","id":"com.apple.Notes"}
+        ]}"#,
+        );
+        assert!(cfg.excludes_selection(Some("Code")));
+        assert!(cfg.excludes_selection(Some("com.apple.notes")));
+        assert!(!cfg.excludes_selection(Some("Code Helper")));
+        assert!(!cfg.excludes_selection(None));
+        cfg.trigger_mode = TriggerMode::Hotkey;
+        assert!(!cfg.excludes_selection(Some("code")));
+    }
+
+    #[test]
     fn migrates_single_ai_profile_with_credentials_and_priority_intact() {
         for engines in [r#"["llm","bing"]"#, r#"{"llm":true,"bing":true}"#] {
             let config = format!(
@@ -819,6 +937,58 @@ mod tests {
     }
 
     #[test]
+    fn official_engines_share_the_old_profile_list_without_inheriting_credentials() {
+        let mut settings = settings_from_json(
+            r#"{
+            "language":"zh-CN", "engines":["llm:old","llm:baidu","bing"],
+            "llm_models":[
+                {"id":"llm:old","api_key":"existing","model":"old-model"},
+                {"id":"llm:baidu","provider":"baidu","app_id":"example","credential_id":"stored"}
+            ]
+        }"#,
+        );
+        let legacy = settings.ai_model("llm:old").unwrap().clone();
+        assert_eq!(legacy.config.provider, Provider::Openai);
+        assert!(serde_json::to_value(&legacy)
+            .unwrap()
+            .get("provider")
+            .is_none());
+        let mut model = settings.ai_model("llm:baidu").unwrap().clone();
+        assert_eq!(settings.engine_names()["llm:baidu"], "百度翻译");
+        model.name = "Custom".into();
+        model.config.credential_id = "foreign".into();
+        AiModelEdit::Save {
+            model: model.clone(),
+        }
+        .apply(&mut settings)
+        .unwrap();
+        assert_eq!(
+            settings.ai_model("llm:baidu").unwrap().config.credential_id,
+            "stored"
+        );
+        assert_eq!(settings.engine_names()["llm:baidu"], "Custom");
+        assert_eq!(settings.engines, ["llm:old", "llm:baidu", "bing"]);
+        model.config.provider = Provider::Youdao;
+        assert!(AiModelEdit::Save {
+            model: model.clone()
+        }
+        .apply(&mut settings)
+        .is_err());
+        model.id = "llm:new".into();
+        assert!(AiModelEdit::Save {
+            model: model.clone()
+        }
+        .apply(&mut settings)
+        .is_err());
+        model.config.api_key = "new-secret".into();
+        model.config.app_id.clear();
+        assert!(AiModelEdit::Save { model }.apply(&mut settings).is_err());
+        let restored = settings_from_json(&serde_json::to_string(&settings).unwrap());
+        assert_eq!(restored.ai_model("llm:old"), Some(&legacy));
+        assert_eq!(restored.llm_models, settings.llm_models);
+    }
+
+    #[test]
     fn new_model_validates_and_appends_without_reordering_enabled_engines() {
         let mut settings = Settings {
             engines: vec!["youdao".into(), "bing".into()],
@@ -832,6 +1002,7 @@ mod tests {
                 model: "   ".into(),
                 api_key: " fixture-key ".into(),
                 base_url: "https://example.invalid/v1".into(),
+                ..Default::default()
             },
         };
         assert!(AiModelEdit::Save {
@@ -852,7 +1023,7 @@ mod tests {
         assert_eq!(settings.engines, ["youdao", "bing", "llm:new"]);
         assert_eq!(settings.result_display, RESULT_DISPLAY_STACKED);
         let saved = settings.ai_model("llm:new").unwrap();
-        assert_eq!(saved.label(), "My model");
+        assert_eq!(saved.label("zh-CN"), "My model");
         assert_eq!(saved.config.model, "fixture-model");
         assert_eq!(saved.config.api_key, "fixture-key");
     }

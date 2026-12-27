@@ -10,7 +10,7 @@ fn endpoint() -> &'static str {
 
 /// 一次性翻译。源语言 auto 检测。
 pub async fn translate(text: &str, source: &str, target: &str) -> Result<String, String> {
-    let client = super::client();
+    let client = super::client()?;
     let resp = client
         .get(endpoint())
         .query(&[

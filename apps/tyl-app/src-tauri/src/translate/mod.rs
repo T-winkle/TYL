@@ -4,12 +4,14 @@
 //! TLS：reqwest 走 rustls-no-provider（aws-lc-sys 交叉编译需 CMake/NASM
 //! 太重），在此安装 ring provider + 平台根证书。惰性一次。
 
+pub mod api;
 pub mod bing;
 pub mod bing_dict;
 pub mod dictionary;
 pub mod google;
 pub mod iciba;
 pub mod llm;
+pub mod local_dictionary;
 #[cfg(any(target_os = "macos", test))]
 mod mac_proxy;
 pub mod mymemory;
@@ -62,7 +64,7 @@ pub fn reset_client() {
     *CLIENT.write().unwrap() = None;
 }
 
-pub fn client() -> reqwest::Client {
+pub fn client() -> Result<reqwest::Client, String> {
     use rustls_platform_verifier::ConfigVerifierExt;
     ensure_tls();
 
@@ -77,13 +79,13 @@ pub fn client() -> reqwest::Client {
     };
     if let Some((cached_key, client)) = CLIENT.read().unwrap().as_ref() {
         if *cached_key == key {
-            return client.clone();
+            return Ok(client.clone());
         }
     }
     let mut cache = CLIENT.write().unwrap();
     if let Some((cached_key, client)) = cache.as_ref() {
         if *cached_key == key {
-            return client.clone();
+            return Ok(client.clone());
         }
     }
     let builder = reqwest::Client::builder()
@@ -93,42 +95,35 @@ pub fn client() -> reqwest::Client {
         .use_preconfigured_tls(
             rustls::ClientConfig::with_platform_verifier().expect("platform verifier"),
         );
-    let client = configure_proxy(builder, &key)
+    let client = configure_proxy(builder, &key)?
         .build()
-        .expect("reqwest client");
+        .map_err(|_| "无法初始化网络连接")?;
     *cache = Some((key, client.clone()));
-    client
+    Ok(client)
 }
 
-fn configure_proxy(builder: reqwest::ClientBuilder, key: &ProxyKey) -> reqwest::ClientBuilder {
-    // Only the proxy selected in TYL may affect requests. Disable reqwest's
-    // automatic proxy detection before adding any explicitly selected proxy.
+fn configure_proxy(
+    builder: reqwest::ClientBuilder,
+    key: &ProxyKey,
+) -> Result<reqwest::ClientBuilder, String> {
+    // Manual mode must never silently send a selection over a direct connection.
     let builder = builder.no_proxy();
+    if key.config.mode == "manual" {
+        return Ok(builder.proxy(key.config.manual_proxy()?));
+    }
     #[cfg(target_os = "macos")]
     if let Some(plan) = &key.mac_proxy {
-        crate::logger::log_str("[net] HTTP client 使用 macOS 系统手动代理");
-        return plan.apply(builder);
+        return Ok(plan.apply(builder));
     }
-    match key.config.reqwest_proxy(key.windows_proxy.as_deref()) {
-        Some(Ok(p)) => {
-            crate::logger::log_str(&format!(
-                "[net] HTTP client 使用代理: mode={}",
-                key.config.mode
-            ));
-            builder.proxy(p)
-        }
-        Some(Err(_)) => {
-            crate::logger::warn("[net] 代理配置无效，使用直连");
-            builder
-        }
-        None => {
-            crate::logger::log_str(&format!(
-                "[net] HTTP client 使用直连（mode={}）",
-                key.config.mode
-            ));
-            builder
+    if key.config.mode == "system" {
+        if let Some(url) = &key.windows_proxy {
+            if let Ok(proxy) = reqwest::Proxy::all(url) {
+                return Ok(builder.proxy(proxy));
+            }
+            crate::logger::warn("[net] 系统代理配置无效，使用直连");
         }
     }
+    Ok(builder)
 }
 
 #[cfg(test)]
@@ -140,6 +135,36 @@ mod proxy_tests {
         process::Command,
         time::Duration,
     };
+
+    #[test]
+    fn manual_proxy_never_falls_back_to_direct() {
+        for url in [
+            "",
+            "http://[",
+            "http:///foo",
+            "socks5://localhost:9000",
+            "https://a:99999",
+            "http://a/path",
+            "http://localhost:0",
+            "http://localhost:8080",
+            "HTTPS://[::1]:3128",
+        ] {
+            let key = ProxyKey {
+                config: crate::settings::ProxySettings {
+                    mode: "manual".into(),
+                    url: url.into(),
+                },
+                windows_proxy: None,
+                #[cfg(target_os = "macos")]
+                mac_proxy: None,
+            };
+            assert_eq!(
+                configure_proxy(reqwest::Client::builder(), &key).is_ok(),
+                matches!(url, "http://localhost:8080" | "HTTPS://[::1]:3128"),
+                "{url}"
+            );
+        }
+    }
 
     #[test]
     fn proxy_modes_ignore_environment() {
@@ -181,8 +206,6 @@ mod proxy_tests {
         let cases = [
             ("off", "", false),
             ("system", "", false),
-            ("manual", "", false),
-            ("manual", "http://[", false),
             ("manual", endpoint.as_str(), true),
             ("system", "", true),
         ];
@@ -228,6 +251,7 @@ mod proxy_tests {
                     reqwest::Client::builder().timeout(Duration::from_secs(3)),
                     &key,
                 )
+                .unwrap()
                 .build()
                 .unwrap();
                 let response = client.get(&url).send().await.unwrap();

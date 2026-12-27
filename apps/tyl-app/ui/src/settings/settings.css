@@ -910,6 +910,7 @@ body {
   overflow-y: auto;
   overflow-wrap: anywhere;
 }
+.excluded-apps .row-text { overflow-wrap: anywhere; }
 .capture-hint {
   border-top: 1px solid var(--divider);
   padding-top: 9px;
@@ -917,6 +918,8 @@ body {
 .capture-permission {
   max-height: none;
 }
+.capture-permission details { margin-top: 8px; }
+.capture-permission summary { cursor: pointer; color: var(--accent); }
 .capture-actions {
   display: flex;
   flex-wrap: wrap;
@@ -1089,7 +1092,10 @@ body {
 }
 .model-heading-icon.is-danger { background: color-mix(in srgb, var(--error) 10%, transparent); color: var(--error); }
 .model-head h2 { margin: 0; font-size: 17px; font-weight: 650; line-height: 1.25; }
-.model-subtitle { margin-top: 4px; color: var(--fg-secondary); font-size: 11px; line-height: 1.4; }
+.model-head .language-select { width: auto; padding-right: 32px; }
+.model-key-heading { display: flex; align-items: center; justify-content: space-between; }
+.model-key-heading button { display: flex; align-items: center; gap: 4px; border: none; background: transparent; padding: 0; color: var(--accent); cursor: pointer; font-size: 11px; }
+.model-subtitle { color: var(--fg-secondary); font-size: 11px; line-height: 1.4; }
 .model-close { width: 29px; height: 29px; }
 .model-body { display: grid; gap: 11px; min-height: 0; overflow: auto; padding: 14px 20px; }
 .model-body .input { width: 100%; min-width: 0; }
@@ -1216,4 +1222,10 @@ body {
     justify-content: flex-end;
     padding-top: 0;
   }
+}
+.dictionary-file-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
 }

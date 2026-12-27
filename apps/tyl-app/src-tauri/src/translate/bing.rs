@@ -166,7 +166,7 @@ pub async fn translate(text: &str, source: &str, target: &str) -> Result<String,
         path.push_str("&from=");
         path.push_str(&map_target(source));
     }
-    let client = super::client();
+    let client = super::client()?;
     let resp = client
         .post(format!("https://{path}"))
         .header("X-MT-Signature", mt_signature(&path))

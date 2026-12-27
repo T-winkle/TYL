@@ -73,6 +73,13 @@ pub fn configure(app: &AppHandle, cfg: &Settings) -> Result<(), String> {
 pub fn save(app: &AppHandle, mut cfg: Settings) -> Result<(), String> {
     let old = settings::current();
     let engines_changed = cfg.engines != old.engines;
+    let proxy_changed = cfg.proxy != old.proxy;
+    let dictionary_changed = cfg.dictionary != old.dictionary;
+    let exclusions_changed =
+        cfg.trigger_mode == TriggerMode::Automatic && cfg.excluded_apps != old.excluded_apps;
+    #[cfg(target_os = "macos")]
+    let enabling_automatic =
+        cfg.trigger_mode == TriggerMode::Automatic && old.trigger_mode != cfg.trigger_mode;
     // Global drafts do not own model profiles, even if a stale client sent a list.
     cfg.llm_models.clone_from(&old.llm_models);
     configure(app, &cfg)?;
@@ -80,10 +87,26 @@ pub fn save(app: &AppHandle, mut cfg: Settings) -> Result<(), String> {
         configure(app, &old).map_err(|restore| format!("{e} ({restore})"))?;
         return Err(e);
     }
-    if engines_changed {
+    if proxy_changed {
+        crate::pipeline::reset_cooldowns();
+    }
+    if dictionary_changed {
+        crate::translate::local_dictionary::release_readers();
+    }
+    if engines_changed || dictionary_changed || exclusions_changed || proxy_changed {
         invalidate_popup_engines(app);
     }
     crate::refresh_tray_i18n(app);
+    #[cfg(target_os = "macos")]
+    if enabling_automatic && !tyl_platform::backend::accessibility_trusted() {
+        if let Err(error) = crate::macos::open_accessibility_settings(
+            app.clone(),
+            false,
+            settings::current().language,
+        ) {
+            crate::logger::warn(&error);
+        }
+    }
     Ok(())
 }
 
@@ -91,6 +114,7 @@ pub(crate) fn invalidate_popup_engines(app: &AppHandle) {
     // Do not send a previously captured selection using outdated settings.
     let pipeline = app.state::<Arc<Pipeline>>();
     pipeline.invalidate();
+    crate::pipeline::clear_cached_results();
     pipeline.clear_capture_settings();
     if let Some(window) = app.get_webview_window("popup") {
         if window.is_visible().unwrap_or(false) || crate::window_ctl::passive_visible() {

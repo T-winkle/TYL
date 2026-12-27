@@ -587,6 +587,25 @@ body {
   font-style: italic;
   text-align: right;
 }
+.dict-local-source {
+  margin: 0 0 8px;
+  color: var(--fg-tertiary);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.dict-local-text {
+  white-space: pre-wrap;
+}
+.dict-examples {
+  margin-top: 8px;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.dict-examples ul {
+  margin: 4px 0 0;
+  padding-inline-start: 1.3em;
+}
 .notice {
   position: absolute;
   bottom: 10px;
@@ -642,16 +661,39 @@ body {
   color: var(--error);
   padding: 8px 0;
 }
-.error-row small {
-  color: var(--fg-tertiary);
-  font-size: 11px;
+.retry-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
+.retry-actions button {
+  padding: 4px 10px;
+  border: 1px solid var(--divider);
+  border-radius: 7px;
+  background: var(--panel-soft);
+  color: var(--fg);
+  font-size: 12px;
+  cursor: pointer;
+}
+.retry-actions button:first-of-type {
+  background: var(--accent-wash);
+  color: var(--accent);
+  border-color: transparent;
+  font-weight: 500;
+}
+.retry-actions button:hover { border-color: var(--accent); }
 .capture-permission {
   padding: 6px 17px 14px;
   overflow-y: auto;
 }
-.capture-permission p {
-  margin: 0 0 10px;
+.capture-permission details { margin-top: 8px; }
+.capture-permission summary { cursor: pointer; color: var(--accent); }
+.capture-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
 }
 .capture-permission button {
   border: 1px solid var(--divider);

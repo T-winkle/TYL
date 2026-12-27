@@ -52,7 +52,7 @@ async fn translate_part(text: &str, source: &str, target: &str) -> Result<String
         "to": target,
         "textList": [text],
     });
-    let response = super::client()
+    let response = super::client()?
         .post(TRANSLATE_ENDPOINT)
         .query(&[
             ("client", CLIENT),
@@ -100,7 +100,7 @@ async fn translate_part(text: &str, source: &str, target: &str) -> Result<String
 }
 
 pub async fn lookup_raw(word: &str) -> Result<Value, String> {
-    let response = super::client()
+    let response = super::client()?
         .get(WORD_PAGE)
         .query(&[("w", word)])
         .header("Referer", "https://www.iciba.com/")
